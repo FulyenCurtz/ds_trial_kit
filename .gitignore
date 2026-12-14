@@ -2,8 +2,13 @@
 out/
 .trial-kit/out/
 **/out/audit_packet.md
-**/out/last_eval.log
 *.log
+
+# Individual participant trial logs, telemetry, and verdicts (STRICTLY LOCAL — never commit)
+trials/*
+!trials/README.md
+!trials/_example/
+!trials/_example/**
 
 # Local database copies & SQLite sidecars (never commit Copilot usage DBs)
 *.db
@@ -12,12 +17,15 @@ out/
 *.sqlite
 *.sqlite3
 
-# Local data files (zero raw data / zero PII in repo)
+# Local data files & secrets (zero raw data / zero PII / zero credentials in repo)
 *.csv
 *.parquet
 *.tsv
 *.xlsx
 *.pkl
+.env
+.env.*
+profiles.yml
 
 # Python / OS / Editor junk
 __pycache__/

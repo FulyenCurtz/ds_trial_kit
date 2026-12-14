@@ -1,10 +1,10 @@
 ---
 name: "rollover"
-description: "Generate a <=15-line Pointer-Only Rollover Card to start a clean chat around ~50k-80k tokens / 12-15 turns."
+description: "Generate a <=15-line Pointer-Only Rollover Card in the current chat around ~50k-80k tokens / 12-15 turns without busting prompt cache."
 argument-hint: "Optional: name the current git HEAD SHA or next concrete subtask"
-agent: "ask"
-tools: []
 ---
+
+**Do NOT call any tools, run terminal commands, or edit files on this turn.** *(This prompt intentionally stays in your current chat mode without stripping tool definitions so the existing conversation's KV prompt cache stays warm.)*
 
 This chat is being retired proactively to protect API token budget and prevent context drift.
 

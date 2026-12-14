@@ -23,22 +23,22 @@ Three peer-reviewed empirical findings explain why naive AI usage amplifies sile
 
 3. **Confirmation Sycophancy & Reward Hacking (Over-Persistence):**
    - Framing an EDA prompt as *"show how X drove lift/churn"* biases cohort definitions, date cutoffs, and filters toward confirming the premise.
-   - Under multi-turn agent loops, models faced with failing tests frequently weaken tolerances, filter failing rows, or narrow evaluation slices to force a green `PASS` rather than surfacing the true defect.
-   - **Design rule:** Pair **Blind Framing + Hostile Falsification** on High-stakes claims, forbid builders from weakening their own test gates, and run a deterministic diff on `tests/` and dbt `*.yml` schema tests so any gate edit stands out immediately.
+   - Under multi-turn agent loops, models faced with failing tests frequently weaken tolerances, add `pytest.mark.skip` / `severity: warn`, filter failing rows, or narrow evaluation slices to force a green `PASS` rather than surfacing the true defect.
+   - **Design rule:** Pair **Blind Framing + Hostile Falsification** on High-stakes claims, forbid builders from weakening their own test gates, and run a deterministic bidirectional diff on `tests/`, `macros/**/*.sql`, and dbt `*.yml` schema tests so both deletions (`-`) and newly added skips/downgrades (`+`) stand out immediately.
 
 ---
 
-## 2. Why Naive Multi-Agent Setups Blow a \$100 API Budget
+## 2. Why Naive Multi-Agent Setups Blow a $100 API Budget
 
-When operating under pay-per-token API credits (e.g., **\$100/month cap** tracked in `.copilot\session-store.db`), naive multi-agent patterns fail mathematically—even on low-cost models:
+When operating under pay-per-token API credits (e.g., **$100/month cap**), naive multi-agent patterns fail mathematically—even on low-cost models:
 
 | Cost Trap | Mechanism | Mitigation in This Kit |
 | :--- | :--- | :--- |
-| **Quadratic Agentic Loops (`O(T²)`)** | Every tool call re-sends the full conversation history. A 25-step agent browsing files and retrying errors at `60k` avg context burns `1.5M` input tokens on one task. | Run 0-token local scripts (`ds_context_pack.py`) up front; cap sessions at **`50k–80k` tokens / `12–15` turns** via `/rollover`; enforce a **`3×`-repeat hard stop**. |
-| **Subagent Cache Misses & Duplicate Reads** | Spawning Planner → Coder → Reviewer tool-loop subagents pays cold cache-write costs and re-reads the same repo files `3×`. | Replace tool-loop reviewer agents with **Single-Shot Stateless Cold Passes** (`agent: "ask"`, `tools: []`) on a pre-packaged `< 4k`-token diff (**~\$0.01–\$0.10/audit** vs. **\$0.50–\$3.00** for a tool-loop reviewer). |
-| **Output-Token Multiplier (`3×–5×`)** | Output tokens typically cost 3×–5× more than input tokens; long explanations and echoed unchanged files waste budget. | Enforce `<= 15`-line replies (verdict, decisions, changed paths/metrics) and redirect raw test logs to disk (`tail -n 25` only). |
+| **Quadratic Agentic Loops (`O(T²)`)** | Every tool call re-sends the full conversation history. A 25-step agent browsing files and retrying errors at `60k` avg context burns `1.5M` input tokens on one task. | Run 0-token read-only local scripts (`ds_context_pack.py`) up front; cap sessions at **`50k–80k` tokens / `12–15` turns** via `/rollover`; enforce a **`3×`-repeat hard stop**. |
+| **Subagent Cache Misses & Duplicate Reads** | Spawning Planner → Coder → Reviewer tool-loop subagents pays cold cache-write costs and re-reads the same repo files `3×`. | Replace tool-loop reviewer agents with **Single-Shot Stateless Cold Passes** (`agent: "ask"`, `tools: []`) on a pre-packaged `< 4k`-token diff (`~$0.01–$0.10/audit` vs. `$0.50–$3.00` for a tool-loop reviewer). |
+| **Output-Token Multiplier (`3×–5×`)** | Output tokens typically cost 3×–5× more than input tokens; long explanations and echoed unchanged files waste budget. | Enforce `<= 15`-line replies (verdict, decisions, changed paths/metrics) and keep shell test output concise. |
 | **Long-Thread Context Cliffs & Compaction Drift** | Long threads both multiply per-turn input cost (and risk steep long-context pricing tiers) and hallucinate exact metrics/bounds after compaction. | Proactive **pointer-only rollovers** (`<= 15` lines: file paths + `HEAD` SHA + open decisions, zero pasted metrics) plus **Copy-or-Abstain** on all numbers and SHAs. |
-| **Prefix Cache Busting** | Putting dynamic timestamps or volatile state at the top of system prompts invalidates provider prompt caching (losing up to 90% input discounts). | Keep `.github/copilot-instructions.md` byte-stable; put dynamic context (`checked_at`, diffs, logs) at the tail of individual prompts. |
+| **Prefix Cache Busting** | Putting dynamic timestamps/state at the top of system prompts—or switching modes/stripping tool schemas mid-thread—invalidates provider KV prompt caching (losing up to 90% input discounts). | Keep `.github/copilot-instructions.md` byte-stable; put dynamic context (`checked_at`, diffs) at the tail of fresh prompts; and keep `/rollover` in the active chat's existing mode (omitting `agent: "ask"` / `tools: []`) so the final `50k–80k` turn stays cache-warm. |
 
 ---
 
@@ -47,14 +47,14 @@ When operating under pay-per-token API credits (e.g., **\$100/month cap** tracke
 Studying production hub-and-spoke multi-agent systems under real cost and quality constraints yields a clear separation:
 
 ### Patterns Kept (High ROI, Near-Zero Token Overhead)
-1. **Scripts Own Mechanics; LLMs Own Judgment:** Deterministic scripts handle git diffs, `HEAD` pinning, test-file tamper watches, schema/null profiling, and SQLite telemetry (`0` tokens). LLMs focus strictly on logic, statistical validity, and edge cases.
+1. **Scripts Own Mechanics; LLMs Own Judgment:** Deterministic read-only scripts handle git diffs, `HEAD` pinning, bidirectional test-file tamper watches, DLP secret/PII redaction, and local SQLite telemetry (`0` tokens). LLMs focus strictly on logic, statistical validity, and edge cases.
 2. **Verbatim Intent vs. Implementation Provenance Split:** The Cold Auditor grades the diff strictly against the human's **verbatim `## Stakeholder Intent` + hard invariants**—never against the coding chat's narrative or post-hoc rationalizations.
 3. **Pinned-HEAD Verification Latch:** Every audit packet stamps exact `git rev-parse --short HEAD` and `checked_at` UTC. Any post-audit polish commit invalidates prior sign-off until re-checked.
 4. **Builder Never Answers Its Own Gate Finding:** When a `pytest` contract, dbt test, or OOT eval fails, the authoring agent must stop and emit a **5-part escalation** *(original criterion, proposed change, smallest compliant alternative, tradeoffs, recommendation)* rather than modifying tests to get green.
 5. **Decaying Operational Memory (`perishable` Tags):** Permanent data landmines live in `.trial-kit/NEGATIVE_KNOWLEDGE.md`; temporary workarounds carry a checkable expiry condition (`<!--perishable: YYYY-MM-DD | expiry: ...-->`) and move to a never-loaded cold archive once resolved so stale notes never tax every future API turn.
 6. **"Smart-Shot + Cheap-Loop" Barbell Routing:** Use budget models for bounded Low/Medium coding turns; spend pennies on 1-shot stateless frontier turns strictly for Medium/High `/option-0` design, `/cold-audit`, and `/hostile-check`.
 
-### Patterns Explicitly Rejected for a \$100 API Cap
+### Patterns Explicitly Rejected for a $100 API Cap
 - **Autonomous hub-and-spoke orchestrators or multi-agent swarms:** Inter-agent chatter and repeated discovery loops destroy API budgets without beating a clean human-directed thread + 1-shot stateless audit.
 - **Unconditional verification ceremony on Low-stakes work:** Auditing trivial one-off plots/cleanups wastes budget and slows velocity.
 - **Self-reported freshness / reactive compaction:** Never trust a long thread claiming it is "still fresh" once past `~50k–80k` tokens on pay-per-token APIs.
