@@ -1,0 +1,29 @@
+# Generated packets, logs, and local scratch (never commit proprietary diffs or raw data)
+out/
+.trial-kit/out/
+**/out/audit_packet.md
+**/out/last_eval.log
+*.log
+
+# Local database copies & SQLite sidecars (never commit Copilot usage DBs)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local data files (zero raw data / zero PII in repo)
+*.csv
+*.parquet
+*.tsv
+*.xlsx
+*.pkl
+
+# Python / OS / Editor junk
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db
