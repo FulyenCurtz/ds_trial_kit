@@ -4,10 +4,13 @@ DS AI Workflow Trial overlay in a target work Git repository (zero PowerShell,
 UTF-8 no-BOM .git/info/exclude management) and scaffolding strictly local-only
 trial logs.
 
+Supports PyCharm + GitHub Copilot / Copilot CLI (primary) and VS Code Copilot
+(secondary) via shared `.github/skills/<name>/SKILL.md` Agent Skills.
+
 Subcommands:
   install     Install the lightweight .github/ + .trial-kit/ overlay into a target repo
   verify      Verify exclude isolation, <60-line cap, clean git status, and collision warnings
-  uninstall   Safely remove kit-owned overlay files without polluting git status
+  uninstall   Safely remove kit-owned overlay files without disturbing pre-existing skills or git status
   init-local  Scaffold gitignored trials/local/trial-log.md inside this Trial Repo
 
 Standard library only (Python 3.9+).
@@ -18,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -32,26 +36,42 @@ MANIFEST_REL = ".trial-kit/.managed-manifest.json"
 NEG_KNOWLEDGE_REL = ".trial-kit/NEGATIVE_KNOWLEDGE.md"
 INSTRUCTIONS_REL = ".github/copilot-instructions.md"
 
-# Target work DS repo overlay (strictly 4 daily prompts — trial-summary.prompt.md
-# stays in the Trial Repo only and is never installed into company DS repos).
+# Target work DS repo overlay (strictly 4 daily skills — trial-summary stays in
+# the Trial Repo only and is never installed into company DS repos).
+DAILY_SKILLS: Tuple[str, ...] = (
+    "cold-audit",
+    "hostile-check",
+    "option-0",
+    "rollover",
+)
+
 MANAGED_FILES: Tuple[Tuple[str, str, bool], ...] = (
     # (src_rel_in_trial_kit, dst_rel_in_target_repo, preserve_if_exists)
     (".github/copilot-instructions.md", ".github/copilot-instructions.md", True),
-    (".github/prompts/cold-audit.prompt.md", ".github/prompts/cold-audit.prompt.md", False),
-    (".github/prompts/hostile-check.prompt.md", ".github/prompts/hostile-check.prompt.md", False),
-    (".github/prompts/option-0.prompt.md", ".github/prompts/option-0.prompt.md", False),
-    (".github/prompts/rollover.prompt.md", ".github/prompts/rollover.prompt.md", False),
+    (".github/skills/cold-audit/SKILL.md", ".github/skills/cold-audit/SKILL.md", False),
+    (".github/skills/hostile-check/SKILL.md", ".github/skills/hostile-check/SKILL.md", False),
+    (".github/skills/option-0/SKILL.md", ".github/skills/option-0/SKILL.md", False),
+    (".github/skills/rollover/SKILL.md", ".github/skills/rollover/SKILL.md", False),
     ("scripts/ds_context_pack.py", ".trial-kit/ds_context_pack.py", False),
     ("templates/NEGATIVE_KNOWLEDGE.md", ".trial-kit/NEGATIVE_KNOWLEDGE.md", True),
 )
 
+# Exclude ONLY kit-owned skill folders — NEVER blanket-exclude `.github/skills/`
+# so pre-existing user or company skills remain completely untouched.
 FULL_EXCLUDE_ENTRIES: Tuple[str, ...] = (
     ".github/copilot-instructions.md",
+    ".github/skills/cold-audit/",
+    ".github/skills/hostile-check/",
+    ".github/skills/option-0/",
+    ".github/skills/rollover/",
+    ".trial-kit/",
+)
+
+LEGACY_PROMPT_FILES: Tuple[str, ...] = (
     ".github/prompts/cold-audit.prompt.md",
     ".github/prompts/hostile-check.prompt.md",
     ".github/prompts/option-0.prompt.md",
     ".github/prompts/rollover.prompt.md",
-    ".trial-kit/",
 )
 
 
@@ -93,9 +113,38 @@ def find_tracked_collisions(repo: Path) -> List[str]:
     for _, dst_rel, _ in MANAGED_FILES:
         if is_git_tracked(repo, dst_rel):
             collisions.append(dst_rel)
+    for skill in DAILY_SKILLS:
+        skill_dir = f".github/skills/{skill}"
+        if is_git_tracked(repo, skill_dir) and f"{skill_dir}/SKILL.md" not in collisions:
+            collisions.append(f"{skill_dir}/")
     if is_git_tracked(repo, ".trial-kit"):
         collisions.append(".trial-kit/")
     return collisions
+
+
+def get_jetbrains_global_instructions_paths() -> List[Path]:
+    """Return Windows and POSIX JetBrains / PyCharm global Copilot instruction paths."""
+    raw_candidates: List[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        raw_candidates.append(
+            Path(local_app_data) / "github-copilot" / "intellij" / "global-copilot-instructions.md"
+        )
+    else:
+        raw_candidates.append(
+            Path.home() / "AppData" / "Local" / "github-copilot" / "intellij" / "global-copilot-instructions.md"
+        )
+    raw_candidates.append(
+        Path.home() / ".config" / "github-copilot" / "intellij" / "global-copilot-instructions.md"
+    )
+    deduped: List[Path] = []
+    seen = set()
+    for cand in raw_candidates:
+        key = str(cand).lower() if sys.platform == "win32" else str(cand)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cand)
+    return deduped
 
 
 def read_exclude_without_block(exclude_file: Path) -> List[str]:
@@ -181,6 +230,22 @@ def run_verify(repo: Path) -> int:
         else:
             print(f"Line-cap check PASS: {INSTRUCTIONS_REL} = {inst_lines} / 60 lines.")
 
+    for skill in DAILY_SKILLS:
+        skill_file = repo / ".github" / "skills" / skill / "SKILL.md"
+        if not skill_file.is_file():
+            print(f"WARNING: missing .github/skills/{skill}/SKILL.md", file=sys.stderr)
+            errors += 1
+
+    # Warn about legacy .github/prompts/*.prompt.md files left over from earlier installs
+    legacy_hits = [p for p in LEGACY_PROMPT_FILES if (repo / p).is_file()]
+    if legacy_hits:
+        print(
+            "WARNING: Legacy deprecated prompt file(s) detected: "
+            + ", ".join(legacy_hits)
+            + ". Remove them to avoid duplicate slash commands now that Agent Skills (.github/skills/<name>/SKILL.md) are installed.",
+            file=sys.stderr,
+        )
+
     # Warn about other workspace instruction files that may double-bill system tokens
     extra_instructions: List[str] = []
     for candidate in ("AGENTS.md", "CLAUDE.md"):
@@ -193,7 +258,21 @@ def run_verify(repo: Path) -> int:
         print(
             "WARNING: Additional workspace instruction file(s) detected: "
             + ", ".join(extra_instructions)
-            + ". Run 'Chat: Open Customizations' in VS Code to ensure Copilot is not double-billing instructions.",
+            + ". Check PyCharm (Settings -> Tools -> GitHub Copilot) or VS Code (Ctrl+Shift+P -> Chat: Open Customizations -> Instructions) to ensure Copilot is not double-billing instructions.",
+            file=sys.stderr,
+        )
+
+    # Warn about JetBrains / PyCharm global Copilot instructions that stack on top of workspace instructions
+    jb_hits: List[str] = []
+    for jb_path in get_jetbrains_global_instructions_paths():
+        if jb_path.is_file():
+            jb_lines = len(jb_path.read_text(encoding="utf-8-sig", errors="replace").splitlines())
+            jb_hits.append(f"{jb_path} ({jb_lines} lines)")
+    if jb_hits:
+        print(
+            "WARNING: JetBrains / PyCharm global Copilot instructions detected: "
+            + ", ".join(jb_hits)
+            + ". Review Settings -> Tools -> GitHub Copilot so global rules do not stack onto or duplicate your <60-line workspace instructions.",
             file=sys.stderr,
         )
 
@@ -204,7 +283,10 @@ def run_verify(repo: Path) -> int:
             "--short",
             "--",
             ".github/copilot-instructions.md",
-            ".github/prompts/",
+            ".github/skills/cold-audit/",
+            ".github/skills/hostile-check/",
+            ".github/skills/option-0/",
+            ".github/skills/rollover/",
             ".trial-kit/",
         ],
     )
@@ -216,7 +298,10 @@ def run_verify(repo: Path) -> int:
         print(f"Verification FAILED with {errors} issue(s).", file=sys.stderr)
         return 1
 
-    print("Verification PASS: all overlay files excluded via .git/info/exclude (UTF-8 no-BOM) and git status is clean.")
+    print("Verification PASS: all overlay files and 4 Agent Skills excluded via .git/info/exclude (UTF-8 no-BOM) and git status is clean.")
+    print("IDE Checks:")
+    print("  - PyCharm (Primary): Settings -> Tools -> GitHub Copilot (verify custom instructions & Agent Skills are active; reload/reopen Chat if newly installed; toggle active-file auto-context OFF before /cold-audit or /hostile-check).")
+    print("  - VS Code (Secondary): Ctrl+Shift+P -> Chat: Open Customizations -> Instructions (confirm only 1 workspace instructions file is loaded; reload window if newly installed so Skills appear).")
     print("Note: .git/info/exclude hides files from Git only — configure Copilot Content Exclusions for sensitive workspace files.")
     return 0
 
@@ -262,7 +347,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     print(
         f"Installed overlay into {repo} (copied={copied}, preserved={preserved}, "
-        f"exclude={exclude_file})."
+        f"skills={len(DAILY_SKILLS)}, exclude={exclude_file})."
     )
     if args.verify:
         return run_verify(repo)
@@ -335,23 +420,28 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     retained_entries: List[str] = []
     if notes_still_present:
         retained_entries.append(".trial-kit/")
-    if preexisting.get(INSTRUCTIONS_REL, False) and (repo / INSTRUCTIONS_REL).is_file():
-        # Pre-existing untracked instructions were owned by the user; do not keep excluding
-        # them unless they were already ignored outside our block.
-        pass
     write_exclude_block(exclude_file, retained_entries)
 
-    # Best-effort cleanup of empty .github/prompts dir only
-    prompts_dir = repo / ".github" / "prompts"
-    if prompts_dir.is_dir() and not any(prompts_dir.iterdir()):
-        prompts_dir.rmdir()
+    # Best-effort cleanup of empty kit skill directories ONLY — NEVER touch
+    # pre-existing user or company skills under `.github/skills/`.
+    skills_root = repo / ".github" / "skills"
+    for skill in DAILY_SKILLS:
+        sdir = skills_root / skill
+        if sdir.is_dir() and not any(sdir.iterdir()):
+            sdir.rmdir()
+    if skills_root.is_dir() and not any(skills_root.iterdir()):
+        skills_root.rmdir()
 
-    print(f"Uninstalled overlay from {repo} (company .gitignore untouched).")
+    print(f"Uninstalled overlay from {repo} (company .gitignore and any pre-existing .github/skills/ untouched).")
     if preserved_notes:
         print(
             "Preserved user-owned file(s): "
             + ", ".join(preserved_notes)
-            + (" (kept .trial-kit/ in .git/info/exclude so git status remains clean; pass --purge-notes to delete .trial-kit/)." if notes_still_present else ".")
+            + (
+                " (kept .trial-kit/ in .git/info/exclude so git status remains clean; pass --purge-notes to delete .trial-kit/)."
+                if notes_still_present
+                else "."
+            )
         )
     return 0
 
@@ -402,9 +492,9 @@ def cmd_init_local(args: argparse.Namespace) -> int:
     print(f"Initialized strictly local-only trial log: {log_path}")
     print("")
     print("Next 3 commands:")
-    print("  1. Verify Copilot DB schema & Day-1 Ask-mode coverage (read-only, 0 temp files):")
+    print("  1. Verify Copilot DB schema & Day-1 coverage (PyCharm Copilot & Copilot CLI primary; read-only, 0 temp files):")
     print("     python ./scripts/trial_telemetry.py inspect")
-    print("  2. Install overlay into your target work DS repo:")
+    print("  2. Install overlay (4 Agent Skills + copilot-instructions.md + .trial-kit/) into your target work DS repo:")
     print('     python ./scripts/trial_setup.py install --target-repo "<path-to-work-ds-repo>" --verify')
     print("  3. After 6 tasks, export private local telemetry & run /trial-summary locally:")
     print(
@@ -416,7 +506,7 @@ def cmd_init_local(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stdlib Python setup CLI for DS AI Workflow Trial Kit (zero PowerShell)."
+        description="Stdlib Python setup CLI for DS AI Workflow Trial Kit (PyCharm Copilot & Copilot CLI primary; VS Code secondary; zero PowerShell)."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

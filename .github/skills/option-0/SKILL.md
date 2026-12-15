@@ -1,12 +1,10 @@
 ---
-name: "option-0"
+name: option-0
 description: "Symptom + Goal First technical diagnosis with mandatory Option 0 (do nothing / simplify) before writing code."
-argument-hint: "State observed symptom, target metric/goal, and relevant file/model names"
-agent: "ask"
-tools: []
+disable-model-invocation: true
 ---
 
-**Do NOT write implementation code on this turn.**
+**Do NOT call any tools, run terminal commands, search the workspace, or edit files on this turn.** *(Operator: open a **brand-new chat**—or Turn 1 before coding—manually set to **Ask** mode, and state the observed symptom, target metric/goal, and 1–2 relevant file or model names.)*
 
 Diagnose the observed symptom and target goal below from first principles before proposing changes.
 

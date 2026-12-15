@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Read-only, zero-temp-copy SQLite telemetry analyzer for local Copilot session-store.db.
 
+Primary users: PyCharm + GitHub Copilot plugin and GitHub Copilot CLI (both populate
+%USERPROFILE%\\.copilot\\session-store.db -> `assistant_usage_events` automatically).
+Secondary users: standard VS Code Copilot Chat does NOT populate `assistant_usage_events`;
+use the `Manual Spend (Fallback)` column in `trials/local/trial-log.md` with your corporate
+Copilot billing/usage portal.
+
 Safely reads `assistant_usage_events` using SQLite's native shared-read `?mode=ro`
 `backup()` directly into `:memory:` (NEVER copying conversation DBs to %TEMP% and
 NEVER mutating or locking live WAL/SHM files).
 
 Privacy guarantee:
-  - Queries ONLY metadata/numeric columns (timestamps, session IDs, model names,
-    token counts, costs/units). Prompt/response text is NEVER read or emitted.
+  - Queries ONLY metadata/numeric columns (timestamps, session IDs, turn indices,
+    subagent metadata, model names, token counts, billing nano-AIU / costs / multipliers).
+    Prompt/response text is NEVER read or emitted.
   - Output reports are strictly LOCAL ONLY — never commit individual telemetry to Git.
 
 Standard library only (Python 3.9+).
@@ -25,6 +32,14 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
+NANO_AIU_PER_AIC = 1_000_000_000.0
+DEFAULT_USD_PER_AIC = 0.01
+
+NANO_AIU_COST_CANDIDATES: Tuple[str, ...] = (
+    "total_nano_aiu",
+    "nano_aiu",
+)
+
 CURRENCY_COST_CANDIDATES: Tuple[str, ...] = (
     "cost_usd",
     "total_cost_usd",
@@ -39,6 +54,7 @@ UNIT_COST_CANDIDATES: Tuple[str, ...] = (
     "credits",
     "credit_cost",
     "premium_requests",
+    "request_multiplier",
     "multiplier",
 )
 
@@ -97,18 +113,76 @@ COLUMN_CANDIDATES: Dict[str, Tuple[str, ...]] = {
         "tokens_out",
         "completion_token_count",
     ),
+    "reasoning_tokens": (
+        "reasoning_tokens",
+        "thinking_tokens",
+        "reasoning_output_tokens",
+    ),
     "total_tokens": (
         "total_tokens",
         "token_count",
         "total_token_count",
     ),
-    "cost": CURRENCY_COST_CANDIDATES + UNIT_COST_CANDIDATES,
+    "cost": NANO_AIU_COST_CANDIDATES + CURRENCY_COST_CANDIDATES + UNIT_COST_CANDIDATES,
+    "request_multiplier": (
+        "request_multiplier",
+        "billing_multiplier",
+        "multiplier",
+    ),
+    "turn_index": (
+        "turn_index",
+        "turn_number",
+        "turn_idx",
+        "turn",
+    ),
+    "agent_id": (
+        "agent_id",
+        "subagent_id",
+    ),
+    "parent_tool_call_id": (
+        "parent_tool_call_id",
+        "parent_call_id",
+    ),
+}
+
+# Explicit substring fallback candidates (prevents short tokens like "turn" or "ts"
+# from accidentally matching unrelated columns like "return_code" or "events").
+SUBSTRING_FALLBACK_CANDIDATES: Dict[str, Tuple[str, ...]] = {
+    "timestamp": ("created_at", "timestamp", "event_time", "occurred_at"),
+    "session_id": ("session_id", "conversation_id", "thread_id", "chat_id"),
+    "model": ("model_id", "model_name", "model"),
+    "input_tokens": ("input_tokens", "prompt_tokens", "input_token_count"),
+    "cache_read_tokens": ("cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens", "cached_tokens"),
+    "cache_write_tokens": ("cache_write_tokens", "cache_creation_input_tokens", "cache_creation_tokens"),
+    "output_tokens": ("output_tokens", "completion_tokens", "output_token_count"),
+    "reasoning_tokens": ("reasoning_tokens", "thinking_tokens"),
+    "total_tokens": ("total_tokens", "total_token_count"),
+    "cost": ("total_nano_aiu", "nano_aiu", "total_cost_usd", "cost_usd", "estimated_cost_usd", "price_usd", "total_cost"),
+    "request_multiplier": ("request_multiplier", "billing_multiplier"),
+    "turn_index": ("turn_index", "turn_number", "turn_idx"),
+    "agent_id": ("agent_id", "subagent_id"),
+    "parent_tool_call_id": ("parent_tool_call_id", "parent_call_id"),
 }
 
 # Substring exclusions to prevent partial/component columns from hijacking roles
 SUBSTRING_EXCLUSIONS: Dict[str, Tuple[str, ...]] = {
-    "cost": ("input_cost", "output_cost", "cache_cost", "cached_cost", "prompt_cost"),
+    "cost": ("input_cost", "output_cost", "cache_cost", "cached_cost", "prompt_cost", "reasoning_cost"),
     "session_id": ("parent_session",),
+}
+
+MAIN_THREAD_AGENT_LABELS: Set[str] = {
+    "",
+    "main",
+    "root",
+    "default",
+    "primary",
+    "chat",
+    "copilot",
+    "copilot-chat",
+    "copilot-agent",
+    "ask",
+    "edit",
+    "agent",
 }
 
 DEFAULT_COPILOT_DB = Path.home() / ".copilot" / "session-store.db"
@@ -127,7 +201,9 @@ def open_readonly_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     if not db_path.is_file():
         raise FileNotFoundError(
             f"SQLite database not found: {db_path}\n"
-            f"Tip: pass --db <path> if your Copilot DB is not at {DEFAULT_COPILOT_DB}"
+            f"Note: PyCharm Copilot & Copilot CLI populate {DEFAULT_COPILOT_DB}. "
+            "Standard VS Code Copilot Chat does not populate assistant_usage_events — "
+            "pass --db <path> if your DB is elsewhere, or use Manual Spend (Fallback) in trials/local/trial-log.md."
         )
 
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -199,7 +275,7 @@ def auto_map_columns(
                 break
         if chosen is None:
             exclusions = SUBSTRING_EXCLUSIONS.get(role, ())
-            for cand in candidates[:4]:
+            for cand in SUBSTRING_FALLBACK_CANDIDATES.get(role, ()):
                 for lc, actual in lower_to_actual.items():
                     if any(ex in lc for ex in exclusions):
                         continue
@@ -212,20 +288,92 @@ def auto_map_columns(
     return mapping
 
 
-def detect_cost_unit(cost_col: Optional[str], explicit_unit: str) -> Tuple[str, bool]:
-    """Return (unit_label, is_currency_usd_comparable)."""
-    if explicit_unit.strip():
-        u = explicit_unit.strip()
-        return u, u.upper() in {"USD", "$", "DOLLARS"}
+def detect_cost_spec(
+    cost_col: Optional[str],
+    explicit_unit: str,
+    usd_per_aic: float = DEFAULT_USD_PER_AIC,
+) -> Dict[str, Any]:
+    """Return billing unit metadata for primary cost column.
+
+    Kinds:
+      - `nano_aiu`: `total_nano_aiu` scaled by 1e-9 -> AIC, plus Est. USD via `usd_per_aic`.
+      - `usd`: direct currency USD column (e.g., `total_cost_usd`).
+      - `unit`: non-USD unit (e.g., `multiplier`, `premium_requests`, `credits`).
+      - `none`: token-only mode (no billing column found).
+    """
     if not cost_col:
-        return "none", False
+        return {
+            "kind": "none",
+            "unit_label": "none",
+            "scale": 1.0,
+            "usd_comparable": False,
+            "usd_per_aic": usd_per_aic,
+        }
+
     lc = cost_col.lower()
+    exp = explicit_unit.strip()
+
+    if lc in NANO_AIU_COST_CANDIDATES or "nano_aiu" in lc:
+        if exp and exp.upper() not in {"AIC", "AIU", "NANO_AIU"}:
+            is_curr = exp.upper() in {"USD", "$", "DOLLARS"}
+            return {
+                "kind": "usd" if is_curr else "unit",
+                "unit_label": "USD" if is_curr else exp,
+                "scale": (usd_per_aic / NANO_AIU_PER_AIC) if is_curr else (1.0 / NANO_AIU_PER_AIC),
+                "usd_comparable": is_curr,
+                "usd_per_aic": usd_per_aic,
+            }
+        return {
+            "kind": "nano_aiu",
+            "unit_label": "AIC",
+            "scale": 1.0 / NANO_AIU_PER_AIC,
+            "usd_comparable": usd_per_aic > 0,
+            "usd_per_aic": usd_per_aic,
+        }
+
+    if exp:
+        is_curr = exp.upper() in {"USD", "$", "DOLLARS"}
+        return {
+            "kind": "usd" if is_curr else "unit",
+            "unit_label": "USD" if is_curr else exp,
+            "scale": 1.0,
+            "usd_comparable": is_curr,
+            "usd_per_aic": usd_per_aic,
+        }
+
     if lc in CURRENCY_COST_CANDIDATES or "usd" in lc or "dollar" in lc or "price" in lc:
-        return "USD", True
+        return {
+            "kind": "usd",
+            "unit_label": "USD",
+            "scale": 1.0,
+            "usd_comparable": True,
+            "usd_per_aic": usd_per_aic,
+        }
     if lc in UNIT_COST_CANDIDATES:
-        return lc, False
-    # Custom override column with unknown unit: display raw column name, do not assume USD
-    return lc, False
+        return {
+            "kind": "unit",
+            "unit_label": lc,
+            "scale": 1.0,
+            "usd_comparable": False,
+            "usd_per_aic": usd_per_aic,
+        }
+    return {
+        "kind": "unit",
+        "unit_label": lc,
+        "scale": 1.0,
+        "usd_comparable": False,
+        "usd_per_aic": usd_per_aic,
+    }
+
+
+def detect_cost_unit(
+    cost_col: Optional[str],
+    explicit_unit: str,
+    usd_per_aic: float = DEFAULT_USD_PER_AIC,
+) -> Tuple[str, bool]:
+    """Return (unit_label, is_currency_usd_comparable)."""
+    spec = detect_cost_spec(cost_col, explicit_unit, usd_per_aic)
+    return str(spec["unit_label"]), bool(spec["usd_comparable"])
 
 
 def parse_timestamp(val: Any) -> Optional[dt.datetime]:
@@ -268,6 +416,15 @@ def to_float(val: Any) -> float:
         return 0.0
 
 
+def to_optional_int(val: Any) -> Optional[int]:
+    if val is None or val == "":
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_col_maps(raw_items: Sequence[str]) -> Dict[str, str]:
     result: Dict[str, str] = {}
     for item in raw_items:
@@ -297,13 +454,33 @@ def resolve_cache_mode(rows: Sequence[Dict[str, Any]], requested: str) -> Tuple[
     cached_rows = [r for r in rows if r["cache_read_tokens"] > 0]
     if not cached_rows:
         return "included", "default (no cached rows observed)"
-    included_like = sum(1 for r in cached_rows if r["input_tokens"] >= r["cache_read_tokens"] and r["input_tokens"] > 0)
+    included_like = sum(
+        1 for r in cached_rows if r["input_tokens"] >= r["cache_read_tokens"] and r["input_tokens"] > 0
+    )
     if included_like / len(cached_rows) >= 0.8:
         return "included", "auto-detected (input_tokens includes cache_read_tokens)"
     return "additive", "auto-detected (input_tokens excludes cache_read_tokens)"
 
 
+def is_subagent_row(row: Dict[str, Any], has_null_or_main_agent: bool) -> bool:
+    """Identify subagent calls via `parent_tool_call_id` (primary) or sparse `agent_id`."""
+    if row.get("parent_tool_call_id"):
+        return True
+    aid = str(row.get("agent_id") or "").strip()
+    if not aid:
+        return False
+    low = aid.lower()
+    if "subagent" in low or "sub-agent" in low or "sub_agent" in low:
+        return True
+    if low not in MAIN_THREAD_AGENT_LABELS and has_null_or_main_agent:
+        return True
+    return False
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
+    if args.usd_per_aic < 0:
+        print("error: --usd-per-aic must be >= 0", file=sys.stderr)
+        return 2
     db_path = Path(args.db)
     overrides = parse_col_maps(args.col_map)
     with open_readonly_snapshot(db_path) as conn:
@@ -316,11 +493,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(f"Database: {db_path} (read via in-memory ?mode=ro snapshot; zero temp files)")
         print(f"Tables ({len(tables)}): {', '.join(tables)}")
         if args.table not in tables:
-            print(f"WARNING: table '{args.table}' not found!", file=sys.stderr)
+            print(
+                f"WARNING: table '{args.table}' not found! "
+                "(Note: VS Code's own globalStorage session-store.db lacks assistant_usage_events; "
+                "PyCharm Copilot and Copilot CLI write to %USERPROFILE%\\.copilot\\session-store.db.)",
+                file=sys.stderr,
+            )
             return 1
         cols = get_table_columns(conn, args.table)
         mapping = auto_map_columns(cols, overrides)
-        cost_unit, is_curr = detect_cost_unit(mapping.get("cost"), args.cost_unit)
+        cost_spec = detect_cost_spec(mapping.get("cost"), args.cost_unit, args.usd_per_aic)
         row_count = conn.execute(
             f"SELECT COUNT(*) FROM {quote_ident(args.table)}"
         ).fetchone()[0]
@@ -333,7 +515,25 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for role, actual in mapping.items():
             extra = ""
             if role == "cost" and actual:
-                extra = f" [unit={cost_unit}, usd_comparable={is_curr}]"
+                if cost_spec["kind"] == "nano_aiu":
+                    rate_str = (
+                        f", est_usd_rate=${args.usd_per_aic:.4f}/AIC"
+                        if args.usd_per_aic > 0
+                        else ", est_usd=disabled (--usd-per-aic 0)"
+                    )
+                    extra = (
+                        f" [unit=AIC (1e9 nano_aiu = 1 AIC){rate_str}, "
+                        f"usd_comparable={cost_spec['usd_comparable']}]"
+                    )
+                else:
+                    extra = (
+                        f" [unit={cost_spec['unit_label']}, "
+                        f"usd_comparable={cost_spec['usd_comparable']}]"
+                    )
+            elif role == "request_multiplier" and actual and actual == mapping.get("cost"):
+                extra = " [same as primary cost column]"
+            elif role == "request_multiplier" and actual:
+                extra = " [secondary metadata]"
             print(f"  - {role}: {actual or '(not detected)'}{extra}")
 
         ts_col = mapping.get("timestamp")
@@ -355,24 +555,61 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 print(f"  - {m or '(null)'}: {cnt} calls")
 
         # 1-row numeric/metadata-only sanity sample (NEVER reads prompt/response text)
-        safe_roles = [r for r in ("timestamp", "model", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "cost") if mapping.get(r)]
+        safe_roles = [
+            r
+            for r in (
+                "timestamp",
+                "model",
+                "turn_index",
+                "agent_id",
+                "parent_tool_call_id",
+                "input_tokens",
+                "cache_read_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+                "cost",
+                "request_multiplier",
+            )
+            if mapping.get(r) and not (r == "request_multiplier" and mapping.get(r) == mapping.get("cost"))
+        ]
+        # Avoid duplicate SQL column aliases when request_multiplier == cost
         if safe_roles and row_count > 0:
             order_clause = f" ORDER BY {quote_ident(ts_col)} DESC" if ts_col else ""
             sel = ", ".join(f"{quote_ident(mapping[r])} AS {quote_ident(r)}" for r in safe_roles)
-            sample = conn.execute(f"SELECT {sel} FROM {quote_ident(args.table)}{order_clause} LIMIT 1").fetchone()
+            sample = conn.execute(
+                f"SELECT {sel} FROM {quote_ident(args.table)}{order_clause} LIMIT 1"
+            ).fetchone()
             if sample:
                 print("\nLatest row (numeric/metadata-only sanity sample — zero prompt text accessed):")
                 for role, val in zip(safe_roles, sample):
-                    print(f"  - {role}: {val}")
+                    if role == "cost" and cost_spec["kind"] == "nano_aiu" and val is not None:
+                        aic = to_float(val) * cost_spec["scale"]
+                        if args.usd_per_aic > 0:
+                            est_usd = aic * args.usd_per_aic
+                            print(
+                                f"  - {role}: {val} (= {aic:.4f} AIC / "
+                                f"~${est_usd:.4f} Est. USD @ ${args.usd_per_aic:.2f}/AIC)"
+                            )
+                        else:
+                            print(f"  - {role}: {val} (= {aic:.4f} AIC)")
+                    else:
+                        print(f"  - {role}: {val}")
 
         print("\nDay-1 Empirical Coverage Check (Mandatory Before Task 1):")
         print("  1. Note the row count above.")
-        print("  2. Run 1 short VS Code Copilot Ask-mode turn.")
-        print("  3. Re-run `inspect` and verify row count incremented by +1 (if not, VS Code Chat logs elsewhere — use the Manual Spend column in trials/local/trial-log.md).")
+        print("  2. Primary (PyCharm Copilot / Copilot CLI): run 1 short Ask-mode turn, then re-run `inspect` and verify row count incremented by +1.")
+        print("  3. Secondary (VS Code Copilot Chat): standard VS Code Chat does NOT populate `assistant_usage_events` — log spend from your corporate Copilot billing portal in `Manual Spend (Fallback)` in `trials/local/trial-log.md`.")
     return 0
 
 
-def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: str) -> Dict[str, Any]:
+def summarize_window(
+    rows: Sequence[Dict[str, Any]],
+    tz: dt.tzinfo,
+    cache_mode: str,
+    zero_based_turns: bool = True,
+    has_null_or_main_agent: bool = True,
+) -> Dict[str, Any]:
     calls = len(rows)
     if calls == 0:
         return {
@@ -382,31 +619,61 @@ def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: 
             "input_tokens": 0,
             "cache_read_tokens": 0,
             "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "reasoning_pct_of_total": None,
             "total_tokens": 0,
             "cache_hit_pct": None,
             "total_cost": 0.0,
+            "total_request_multiplier": 0.0,
             "mean_cost_per_session": 0.0,
             "median_cost_per_session": 0.0,
             "cost_per_active_day": 0.0,
             "projected_20d_cost": 0.0,
+            "median_turns_per_session": None,
+            "max_turns_per_session": None,
+            "sessions_over_15_turns": 0,
+            "subagent_calls": 0,
+            "main_calls": 0,
+            "subagent_cost": 0.0,
+            "main_cost": 0.0,
+            "subagent_tokens": 0,
+            "main_tokens": 0,
+            "subagent_call_pct": None,
+            "subagent_spend_pct": None,
             "by_model": {},
             "top_sessions": [],
         }
 
     days: Set[str] = set()
     by_session: Dict[str, Dict[str, Any]] = defaultdict(
-        lambda: {"calls": 0, "tokens": 0, "cost": 0.0, "models": set()}
+        lambda: {
+            "calls": 0,
+            "tokens": 0,
+            "cost": 0.0,
+            "request_multiplier": 0.0,
+            "turn_indices": set(),
+            "models": set(),
+        }
     )
     by_model: Dict[str, Dict[str, Any]] = defaultdict(
-        lambda: {"calls": 0, "tokens": 0, "cost": 0.0}
+        lambda: {"calls": 0, "tokens": 0, "cost": 0.0, "request_multiplier": 0.0}
     )
 
     in_tok = 0
     cache_tok = 0
     cw_tok = 0
     out_tok = 0
+    reas_tok = 0
     tot_tok = 0
     tot_cost = 0.0
+    tot_rm = 0.0
+
+    sub_calls = 0
+    main_calls = 0
+    sub_cost = 0.0
+    main_cost = 0.0
+    sub_tok = 0
+    main_tok = 0
 
     for r in rows:
         local_day = r["ts"].astimezone(tz).strftime("%Y-%m-%d")
@@ -415,6 +682,7 @@ def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: 
         r_cache = r["cache_read_tokens"]
         r_cw = r["cache_write_tokens"]
         r_out = r["output_tokens"]
+        r_reas = r["reasoning_tokens"]
         r_tot = r["raw_total_tokens"]
         if r_tot == 0:
             if cache_mode == "included":
@@ -426,23 +694,54 @@ def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: 
         cache_tok += r_cache
         cw_tok += r_cw
         out_tok += r_out
+        reas_tok += r_reas
         tot_tok += r_tot
         tot_cost += r["cost"]
+        tot_rm += r["request_multiplier"]
+
+        if is_subagent_row(r, has_null_or_main_agent):
+            sub_calls += 1
+            sub_cost += r["cost"]
+            sub_tok += r_tot
+        else:
+            main_calls += 1
+            main_cost += r["cost"]
+            main_tok += r_tot
 
         sid = r["session_id"]
         by_session[sid]["calls"] += 1
         by_session[sid]["tokens"] += r_tot
         by_session[sid]["cost"] += r["cost"]
+        by_session[sid]["request_multiplier"] += r["request_multiplier"]
+        if r["turn_index"] is not None:
+            by_session[sid]["turn_indices"].add(r["turn_index"])
         by_session[sid]["models"].add(r["model"])
 
         m = r["model"]
         by_model[m]["calls"] += 1
         by_model[m]["tokens"] += r_tot
         by_model[m]["cost"] += r["cost"]
+        by_model[m]["request_multiplier"] += r["request_multiplier"]
 
     sess_costs = [v["cost"] for v in by_session.values()]
     active_days = len(days)
     cost_per_day = tot_cost / active_days if active_days else 0.0
+
+    # Turn-depth rollover metrics per session
+    session_turns_map: Dict[str, Optional[int]] = {}
+    turn_counts: List[int] = []
+    for sid, v in by_session.items():
+        t_idx = v["turn_indices"]
+        if t_idx:
+            depth = max(len(t_idx), max(t_idx) + (1 if zero_based_turns else 0))
+            session_turns_map[sid] = depth
+            turn_counts.append(depth)
+        else:
+            session_turns_map[sid] = None
+
+    median_turns: Optional[float] = statistics.median(turn_counts) if turn_counts else None
+    max_turns: Optional[int] = max(turn_counts) if turn_counts else None
+    over_15 = sum(1 for t in turn_counts if t > 15)
 
     if cache_tok > 0:
         if cache_mode == "included":
@@ -453,13 +752,24 @@ def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: 
     else:
         cache_hit_pct = None
 
+    reas_pct: Optional[float] = (100.0 * reas_tok / tot_tok) if (tot_tok > 0 and reas_tok > 0) else (0.0 if tot_tok > 0 else None)
+    sub_call_pct: Optional[float] = (100.0 * sub_calls / calls) if calls > 0 else None
+    if tot_cost > 0:
+        sub_spend_pct: Optional[float] = 100.0 * sub_cost / tot_cost
+    elif tot_tok > 0:
+        sub_spend_pct = 100.0 * sub_tok / tot_tok
+    else:
+        sub_spend_pct = None
+
     top_sessions = sorted(
         (
             {
                 "session": (sid[:10] + "..." if len(sid) > 13 else sid),
                 "calls": v["calls"],
+                "turns": session_turns_map[sid],
                 "tokens": v["tokens"],
                 "cost": v["cost"],
+                "request_multiplier": v["request_multiplier"],
                 "models": ", ".join(sorted(v["models"])),
             }
             for sid, v in by_session.items()
@@ -475,13 +785,27 @@ def summarize_window(rows: Sequence[Dict[str, Any]], tz: dt.tzinfo, cache_mode: 
         "input_tokens": in_tok,
         "cache_read_tokens": cache_tok,
         "output_tokens": out_tok,
+        "reasoning_tokens": reas_tok,
+        "reasoning_pct_of_total": reas_pct,
         "total_tokens": tot_tok,
         "cache_hit_pct": cache_hit_pct,
         "total_cost": tot_cost,
+        "total_request_multiplier": tot_rm,
         "mean_cost_per_session": statistics.mean(sess_costs) if sess_costs else 0.0,
         "median_cost_per_session": statistics.median(sess_costs) if sess_costs else 0.0,
         "cost_per_active_day": cost_per_day,
         "projected_20d_cost": cost_per_day * 20.0,
+        "median_turns_per_session": median_turns,
+        "max_turns_per_session": max_turns,
+        "sessions_over_15_turns": over_15,
+        "subagent_calls": sub_calls,
+        "main_calls": main_calls,
+        "subagent_cost": sub_cost,
+        "main_cost": main_cost,
+        "subagent_tokens": sub_tok,
+        "main_tokens": main_tok,
+        "subagent_call_pct": sub_call_pct,
+        "subagent_spend_pct": sub_spend_pct,
         "by_model": dict(by_model),
         "top_sessions": top_sessions,
     }
@@ -493,6 +817,14 @@ def fmt_pct_delta(base: float, trial: float) -> str:
     delta = ((trial - base) / base) * 100.0
     sign = "+" if delta > 0 else ""
     return f"{sign}{delta:.1f}%"
+
+
+def fmt_turns(median_t: Optional[float], max_t: Optional[int], over_15: int) -> str:
+    if median_t is None or max_t is None:
+        return "n/a"
+    med_str = f"{median_t:.1f}" if median_t % 1 else f"{int(median_t)}"
+    suffix = f" ({over_15} >15t)" if over_15 > 0 else ""
+    return f"{med_str} / {max_t}{suffix}"
 
 
 def load_session_filter(session_ids: Sequence[str], session_file: str) -> Set[str]:
@@ -509,6 +841,10 @@ def load_session_filter(session_ids: Sequence[str], session_file: str) -> Set[st
 
 
 def cmd_report(args: argparse.Namespace) -> int:
+    if args.usd_per_aic < 0:
+        print("error: --usd-per-aic must be >= 0", file=sys.stderr)
+        return 2
+
     db_path = Path(args.db)
     overrides = parse_col_maps(args.col_map)
     tz, tz_label = resolve_timezone(args.tz)
@@ -535,6 +871,10 @@ def cmd_report(args: argparse.Namespace) -> int:
             )
             return 1
 
+        cost_col = mapping.get("cost")
+        cost_spec = detect_cost_spec(cost_col, args.cost_unit, args.usd_per_aic)
+        cost_scale = float(cost_spec["scale"])
+
         select_roles = [r for r, c in mapping.items() if c is not None]
         sql = (
             "SELECT "
@@ -555,6 +895,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             continue
         ts_in_tz = ts.astimezone(tz)
         sid = str(rec.get("session_id") or f"day-{ts_in_tz.strftime('%Y%m%d')}")
+        raw_parent = rec.get("parent_tool_call_id")
+        raw_agent = rec.get("agent_id")
         normalized = {
             "ts": ts,
             "session_id": sid,
@@ -563,8 +905,13 @@ def cmd_report(args: argparse.Namespace) -> int:
             "cache_read_tokens": int(to_float(rec.get("cache_read_tokens"))),
             "cache_write_tokens": int(to_float(rec.get("cache_write_tokens"))),
             "output_tokens": int(to_float(rec.get("output_tokens"))),
+            "reasoning_tokens": int(to_float(rec.get("reasoning_tokens"))),
             "raw_total_tokens": int(to_float(rec.get("total_tokens"))),
-            "cost": to_float(rec.get("cost")),
+            "cost": to_float(rec.get("cost")) * cost_scale,
+            "request_multiplier": to_float(rec.get("request_multiplier")),
+            "turn_index": to_optional_int(rec.get("turn_index")),
+            "agent_id": str(raw_agent).strip() if raw_agent is not None else "",
+            "parent_tool_call_id": str(raw_parent).strip() if raw_parent is not None else "",
         }
         if baseline_start <= ts_in_tz < trial_start:
             baseline_rows.append(normalized)
@@ -573,21 +920,65 @@ def cmd_report(args: argparse.Namespace) -> int:
                 continue
             trial_rows.append(normalized)
 
-    cache_mode, cache_note = resolve_cache_mode(baseline_rows + trial_rows, args.cache_mode)
-    base = summarize_window(baseline_rows, tz, cache_mode)
-    trial = summarize_window(trial_rows, tz, cache_mode)
+    all_window_rows = baseline_rows + trial_rows
+    cache_mode, cache_note = resolve_cache_mode(all_window_rows, args.cache_mode)
 
-    cost_col = mapping.get("cost")
+    all_turns = [r["turn_index"] for r in all_window_rows if r["turn_index"] is not None]
+    zero_based_turns = (min(all_turns) == 0) if all_turns else True
+    has_null_or_main_agent = any(
+        (not r["agent_id"]) or (r["agent_id"].lower() in MAIN_THREAD_AGENT_LABELS)
+        for r in all_window_rows
+    )
+
+    base = summarize_window(baseline_rows, tz, cache_mode, zero_based_turns, has_null_or_main_agent)
+    trial = summarize_window(trial_rows, tz, cache_mode, zero_based_turns, has_null_or_main_agent)
+
     has_cost = cost_col is not None
-    cost_unit, is_currency = detect_cost_unit(cost_col, args.cost_unit)
+    cost_kind = str(cost_spec["kind"])
+    unit_hdr = str(cost_spec["unit_label"])
+    is_currency = bool(cost_spec["usd_comparable"])
+    show_aic_usd = cost_kind == "nano_aiu" and args.usd_per_aic > 0
+    usd_rate = args.usd_per_aic
+
+    has_reasoning = mapping.get("reasoning_tokens") is not None
+    has_turns = mapping.get("turn_index") is not None
+    has_subagent_cols = (
+        mapping.get("parent_tool_call_id") is not None or mapping.get("agent_id") is not None
+    )
+    rm_col = mapping.get("request_multiplier")
+    has_secondary_rm = rm_col is not None and rm_col != cost_col
+
     generated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    unit_hdr = "USD" if is_currency else cost_unit
-    budget_line = (
-        f"- **Monthly Budget Cap:** `${args.budget:.2f}` (`${args.budget / 20.0:.2f}/workday` across 20 workdays)"
-        if is_currency
-        else f"- **Monthly Budget Cap (Reference):** `{args.budget:.2f}` *(WARNING: detected column `{cost_col}` is non-USD unit `{cost_unit}` — do NOT compare directly against a USD cap unless units match!)*"
-    )
+    if cost_kind == "nano_aiu" and show_aic_usd:
+        equiv_aic = args.budget / usd_rate
+        budget_line = (
+            f"- **Monthly Budget Cap:** `${args.budget:.2f}` (`${args.budget / 20.0:.2f}/workday` "
+            f"across 20 workdays; `~{equiv_aic:,.1f} AIC` @ `${usd_rate:.2f}/AIC`)"
+        )
+        cost_meta = f"`{cost_col}` (`AIC` + `Est. USD` @ `${usd_rate:.4f}/AIC`)"
+    elif cost_kind == "nano_aiu":
+        budget_line = (
+            f"- **Monthly Budget Cap (Reference):** `{args.budget:.2f}` "
+            "*(Est. USD conversion disabled via `--usd-per-aic 0`; reporting raw AIC only.)*"
+        )
+        cost_meta = f"`{cost_col}` (`AIC`)"
+    elif is_currency:
+        budget_line = (
+            f"- **Monthly Budget Cap:** `${args.budget:.2f}` (`${args.budget / 20.0:.2f}/workday` across 20 workdays)"
+        )
+        cost_meta = f"`{cost_col}` (`{unit_hdr}`)"
+    else:
+        budget_line = (
+            f"- **Monthly Budget Cap (Reference):** `{args.budget:.2f}` "
+            f"*(WARNING: detected column `{cost_col}` is non-USD unit `{unit_hdr}` — do NOT compare directly against a USD cap unless units match!)*"
+        )
+        cost_meta = f"`{cost_col or 'NONE (token-only mode)'}` (`{unit_hdr}`)"
+
+    if has_secondary_rm:
+        cost_meta += f" | **Secondary Billing Metadata:** `{rm_col}`"
+    if unparsed_ts:
+        cost_meta += f" | **Unparsed Timestamp Rows:** `{unparsed_ts}`"
 
     lines = [
         "# Copilot API Telemetry Report (Baseline vs. Trial)",
@@ -595,14 +986,13 @@ def cmd_report(args: argparse.Namespace) -> int:
         "> **LOCAL ONLY — Do not commit individual telemetry to shared Git.**",
         "",
         f"- **Generated (UTC):** `{generated_at}`",
-        f"- **Source Table:** `{args.table}` (in-memory `?mode=ro` snapshot; zero temp files; zero prompt text accessed)",
+        f"- **Source Table:** `{args.table}` (in-memory `?mode=ro` snapshot; zero temp files; zero prompt text accessed; populated by **PyCharm Copilot & Copilot CLI** — VS Code Chat users use `Manual Spend (Fallback)`)",
         f"- **Timezone for Active-Day Bucketing:** `{tz_label}`",
         f"- **Baseline Window:** `{baseline_start.strftime('%Y-%m-%d')}` to `{(trial_start - dt.timedelta(days=1)).strftime('%Y-%m-%d')}` (`{args.baseline_days}` days)",
         f"- **Trial Window:** `{trial_start.strftime('%Y-%m-%d')}` to `{(trial_end - dt.timedelta(days=1)).strftime('%Y-%m-%d')}`"
         + (f" (filtered to `{len(session_filter)}` session ID(s))" if session_filter else " (all sessions in window)"),
         budget_line,
-        f"- **Detected Cost Column & Unit:** `{cost_col or 'NONE (token-only mode)'}` (`{unit_hdr}`)"
-        + (f" | **Unparsed Timestamp Rows:** `{unparsed_ts}`" if unparsed_ts else ""),
+        f"- **Detected Cost Column & Unit:** {cost_meta}",
         f"- **Cache-Token Convention:** `{cache_mode}` ({cache_note})",
         "",
         "## 1. Baseline vs. Trial Summary",
@@ -619,34 +1009,126 @@ def cmd_report(args: argparse.Namespace) -> int:
         b_c = f"{base['cache_hit_pct']:.1f}%" if base["cache_hit_pct"] is not None else "n/a"
         t_c = f"{trial['cache_hit_pct']:.1f}%" if trial["cache_hit_pct"] is not None else "n/a"
         lines.append(f"| Prompt Cache Hit Rate | {b_c} | {t_c} | — |")
-    if has_cost:
-        lines.extend(
-            [
-                f"| Total ({unit_hdr}) | {base['total_cost']:.4f} | {trial['total_cost']:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
-                f"| Mean / Session ({unit_hdr}) | {base['mean_cost_per_session']:.4f} | {trial['mean_cost_per_session']:.4f} | {fmt_pct_delta(base['mean_cost_per_session'], trial['mean_cost_per_session'])} |",
-                f"| Median / Session ({unit_hdr}) | {base['median_cost_per_session']:.4f} | {trial['median_cost_per_session']:.4f} | {fmt_pct_delta(base['median_cost_per_session'], trial['median_cost_per_session'])} |",
-                f"| Per Active Workday ({unit_hdr}) | {base['cost_per_active_day']:.4f} | {trial['cost_per_active_day']:.4f} | {fmt_pct_delta(base['cost_per_active_day'], trial['cost_per_active_day'])} |",
-                f"| **Projected 20-Day Monthly Pace ({unit_hdr})** | **{base['projected_20d_cost']:.2f}** | **{trial['projected_20d_cost']:.2f}** | **{fmt_pct_delta(base['projected_20d_cost'], trial['projected_20d_cost'])}** |",
-            ]
+
+    if has_reasoning:
+        b_rp = f" ({base['reasoning_pct_of_total']:.1f}% of total)" if base["reasoning_pct_of_total"] is not None else ""
+        t_rp = f" ({trial['reasoning_pct_of_total']:.1f}% of total)" if trial["reasoning_pct_of_total"] is not None else ""
+        lines.append(
+            f"| Reasoning Tokens | {base['reasoning_tokens']:,}{b_rp} | "
+            f"{trial['reasoning_tokens']:,}{t_rp} | "
+            f"{fmt_pct_delta(base['reasoning_tokens'], trial['reasoning_tokens'])} |"
         )
 
-    lines.extend(["", "## 2. Trial Model Mix", "", f"| Model | API Calls | Total Tokens | Total ({unit_hdr}) |", "| :--- | ---: | ---: | ---: |"])
+    if has_turns:
+        b_t = fmt_turns(base["median_turns_per_session"], base["max_turns_per_session"], base["sessions_over_15_turns"])
+        t_t = fmt_turns(trial["median_turns_per_session"], trial["max_turns_per_session"], trial["sessions_over_15_turns"])
+        lines.append(f"| Median / Max Turns per Session (Rollover Check) | {b_t} | {t_t} | — |")
+
+    if has_subagent_cols:
+        b_sc = f"{base['subagent_calls']:,} ({base['subagent_call_pct']:.1f}%)" if base["subagent_call_pct"] is not None else "n/a"
+        t_sc = f"{trial['subagent_calls']:,} ({trial['subagent_call_pct']:.1f}%)" if trial["subagent_call_pct"] is not None else "n/a"
+        b_ss = (
+            f"{base['subagent_spend_pct']:.1f}% subagent / {100.0 - base['subagent_spend_pct']:.1f}% main"
+            if base["subagent_spend_pct"] is not None
+            else "n/a"
+        )
+        t_ss = (
+            f"{trial['subagent_spend_pct']:.1f}% subagent / {100.0 - trial['subagent_spend_pct']:.1f}% main"
+            if trial["subagent_spend_pct"] is not None
+            else "n/a"
+        )
+        spend_basis = "Spend" if has_cost else "Tokens"
+        lines.append(f"| Subagent Calls (% of Calls) | {b_sc} | {t_sc} | — |")
+        lines.append(f"| Subagent vs. Main-Thread {spend_basis} Share | {b_ss} | {t_ss} | — |")
+
+    if has_cost:
+        if show_aic_usd:
+            lines.extend(
+                [
+                    f"| Total Billing (AIC) | {base['total_cost']:.4f} | {trial['total_cost']:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
+                    f"| Total Est. USD (@ ${usd_rate:.2f}/AIC) | ${base['total_cost'] * usd_rate:.4f} | ${trial['total_cost'] * usd_rate:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
+                    f"| Mean / Session (AIC / Est. USD) | {base['mean_cost_per_session']:.4f} (${base['mean_cost_per_session'] * usd_rate:.4f}) | {trial['mean_cost_per_session']:.4f} (${trial['mean_cost_per_session'] * usd_rate:.4f}) | {fmt_pct_delta(base['mean_cost_per_session'], trial['mean_cost_per_session'])} |",
+                    f"| Median / Session (AIC / Est. USD) | {base['median_cost_per_session']:.4f} (${base['median_cost_per_session'] * usd_rate:.4f}) | {trial['median_cost_per_session']:.4f} (${trial['median_cost_per_session'] * usd_rate:.4f}) | {fmt_pct_delta(base['median_cost_per_session'], trial['median_cost_per_session'])} |",
+                    f"| Per Active Workday (AIC / Est. USD) | {base['cost_per_active_day']:.4f} (${base['cost_per_active_day'] * usd_rate:.4f}) | {trial['cost_per_active_day']:.4f} (${trial['cost_per_active_day'] * usd_rate:.4f}) | {fmt_pct_delta(base['cost_per_active_day'], trial['cost_per_active_day'])} |",
+                    f"| **Projected 20-Day Monthly Pace (AIC / Est. USD)** | **{base['projected_20d_cost']:.2f} AIC (${base['projected_20d_cost'] * usd_rate:.2f})** | **{trial['projected_20d_cost']:.2f} AIC (${trial['projected_20d_cost'] * usd_rate:.2f})** | **{fmt_pct_delta(base['projected_20d_cost'], trial['projected_20d_cost'])}** |",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"| Total ({unit_hdr}) | {base['total_cost']:.4f} | {trial['total_cost']:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
+                    f"| Mean / Session ({unit_hdr}) | {base['mean_cost_per_session']:.4f} | {trial['mean_cost_per_session']:.4f} | {fmt_pct_delta(base['mean_cost_per_session'], trial['mean_cost_per_session'])} |",
+                    f"| Median / Session ({unit_hdr}) | {base['median_cost_per_session']:.4f} | {trial['median_cost_per_session']:.4f} | {fmt_pct_delta(base['median_cost_per_session'], trial['median_cost_per_session'])} |",
+                    f"| Per Active Workday ({unit_hdr}) | {base['cost_per_active_day']:.4f} | {trial['cost_per_active_day']:.4f} | {fmt_pct_delta(base['cost_per_active_day'], trial['cost_per_active_day'])} |",
+                    f"| **Projected 20-Day Monthly Pace ({unit_hdr})** | **{base['projected_20d_cost']:.2f}** | **{trial['projected_20d_cost']:.2f}** | **{fmt_pct_delta(base['projected_20d_cost'], trial['projected_20d_cost'])}** |",
+                ]
+            )
+
+    if has_secondary_rm:
+        lines.append(
+            f"| Total Request Multiplier (Secondary Metadata) | {base['total_request_multiplier']:.2f} | "
+            f"{trial['total_request_multiplier']:.2f} | "
+            f"{fmt_pct_delta(base['total_request_multiplier'], trial['total_request_multiplier'])} |"
+        )
+
+    # Section 2: Trial Model Mix
+    if show_aic_usd:
+        m_hdr = "| Model | API Calls | Total Tokens | Total (AIC) | Est. USD |" + (" Req. Mult. |" if has_secondary_rm else "")
+        m_sep = "| :--- | ---: | ---: | ---: | ---: |" + (" ---: |" if has_secondary_rm else "")
+    else:
+        m_hdr = f"| Model | API Calls | Total Tokens | Total ({unit_hdr}) |" + (" Req. Mult. |" if has_secondary_rm else "")
+        m_sep = "| :--- | ---: | ---: | ---: |" + (" ---: |" if has_secondary_rm else "")
+    lines.extend(["", "## 2. Trial Model Mix", "", m_hdr, m_sep])
     if trial["by_model"]:
         for m, stats in sorted(
             trial["by_model"].items(), key=lambda kv: (kv[1]["cost"], kv[1]["tokens"]), reverse=True
         ):
-            lines.append(f"| `{m}` | {stats['calls']:,} | {stats['tokens']:,} | {stats['cost']:.4f} |")
+            rm_cell = f" {stats['request_multiplier']:.2f} |" if has_secondary_rm else ""
+            if show_aic_usd:
+                lines.append(
+                    f"| `{m}` | {stats['calls']:,} | {stats['tokens']:,} | "
+                    f"{stats['cost']:.4f} | ${stats['cost'] * usd_rate:.4f} |{rm_cell}"
+                )
+            else:
+                lines.append(
+                    f"| `{m}` | {stats['calls']:,} | {stats['tokens']:,} | {stats['cost']:.4f} |{rm_cell}"
+                )
     else:
-        lines.append("| *(no trial rows yet)* | 0 | 0 | 0.0000 |")
+        empty_tail = " 0.00 |" if has_secondary_rm else ""
+        if show_aic_usd:
+            lines.append(f"| *(no trial rows yet)* | 0 | 0 | 0.0000 | $0.0000 |{empty_tail}")
+        else:
+            lines.append(f"| *(no trial rows yet)* | 0 | 0 | 0.0000 |{empty_tail}")
 
-    lines.extend(["", "## 3. Top 5 Highest-Spend Trial Sessions (Private Runaway-Loop Check)", "", f"| Session (Truncated) | API Calls | Total Tokens | Total ({unit_hdr}) | Model(s) |", "| :--- | ---: | ---: | ---: | :--- |"])
+    # Section 3: Top 5 Highest-Spend Trial Sessions
+    t_hdr_col = " Turns |" if has_turns else ""
+    t_sep_col = " ---: |" if has_turns else ""
+    if show_aic_usd:
+        s_hdr = f"| Session (Truncated) | API Calls |{t_hdr_col} Total Tokens | Total (AIC) | Est. USD | Model(s) |"
+        s_sep = f"| :--- | ---: |{t_sep_col} ---: | ---: | ---: | :--- |"
+    else:
+        s_hdr = f"| Session (Truncated) | API Calls |{t_hdr_col} Total Tokens | Total ({unit_hdr}) | Model(s) |"
+        s_sep = f"| :--- | ---: |{t_sep_col} ---: | ---: | :--- |"
+    lines.extend(["", "## 3. Top 5 Highest-Spend Trial Sessions (Private Runaway-Loop Check)", "", s_hdr, s_sep])
     if trial["top_sessions"]:
         for s in trial["top_sessions"]:
-            lines.append(
-                f"| `{s['session']}` | {s['calls']:,} | {s['tokens']:,} | {s['cost']:.4f} | `{s['models']}` |"
-            )
+            turns_cell = f" {s['turns'] if s['turns'] is not None else 'n/a'} |" if has_turns else ""
+            if show_aic_usd:
+                lines.append(
+                    f"| `{s['session']}` | {s['calls']:,} |{turns_cell} {s['tokens']:,} | "
+                    f"{s['cost']:.4f} | ${s['cost'] * usd_rate:.4f} | `{s['models']}` |"
+                )
+            else:
+                lines.append(
+                    f"| `{s['session']}` | {s['calls']:,} |{turns_cell} {s['tokens']:,} | "
+                    f"{s['cost']:.4f} | `{s['models']}` |"
+                )
     else:
-        lines.append("| *(no trial sessions yet)* | 0 | 0 | 0.0000 | — |")
+        turns_empty = " — |" if has_turns else ""
+        if show_aic_usd:
+            lines.append(f"| *(no trial sessions yet)* | 0 |{turns_empty} 0 | 0.0000 | $0.0000 | — |")
+        else:
+            lines.append(f"| *(no trial sessions yet)* | 0 |{turns_empty} 0 | 0.0000 | — |")
 
     report = "\n".join(lines) + "\n"
     if args.out:
@@ -654,7 +1136,11 @@ def cmd_report(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(report)
-        print(f"wrote {out_path} (baseline_calls={base['calls']}, trial_calls={trial['calls']}, unit={unit_hdr}, cache_mode={cache_mode})")
+        unit_desc = f"AIC+EstUSD@${usd_rate:.2f}" if show_aic_usd else unit_hdr
+        print(
+            f"wrote {out_path} (baseline_calls={base['calls']}, trial_calls={trial['calls']}, "
+            f"unit={unit_desc}, cache_mode={cache_mode})"
+        )
     else:
         print(report)
     return 0
@@ -662,7 +1148,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Read-only, zero-temp-copy analyzer for local Copilot session-store.db usage telemetry."
+        description="Read-only, zero-temp-copy analyzer for local Copilot session-store.db usage telemetry (PyCharm Copilot & Copilot CLI primary)."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -670,7 +1156,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_ins.add_argument("--db", default=str(DEFAULT_COPILOT_DB), help=f"Path to session-store.db (default: {DEFAULT_COPILOT_DB})")
     p_ins.add_argument("--table", default="assistant_usage_events", help="Usage table name")
     p_ins.add_argument("--col-map", action="append", default=[], help="Override mapping: role=col")
-    p_ins.add_argument("--cost-unit", default="", help="Explicit cost unit label (e.g., USD, credits, premium_requests)")
+    p_ins.add_argument("--cost-unit", default="", help="Explicit cost unit label (e.g., AIC, USD, credits, request_multiplier)")
+    p_ins.add_argument(
+        "--usd-per-aic",
+        type=float,
+        default=DEFAULT_USD_PER_AIC,
+        help=f"Estimated USD per AIC when converting total_nano_aiu (default: {DEFAULT_USD_PER_AIC}; pass 0 for AIC only)",
+    )
 
     p_rep = sub.add_parser("report", help="Generate private local Baseline vs. Trial Markdown telemetry report")
     p_rep.add_argument("--db", default=str(DEFAULT_COPILOT_DB), help=f"Path to session-store.db (default: {DEFAULT_COPILOT_DB})")
@@ -679,6 +1171,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_rep.add_argument("--trial-end", default="", help="Optional trial end date (YYYY-MM-DD in selected --tz)")
     p_rep.add_argument("--baseline-days", type=int, default=14, help="Days before trial-start for baseline (default: 14)")
     p_rep.add_argument("--budget", type=float, default=100.0, help="Monthly cap in USD/credits (default: 100)")
+    p_rep.add_argument(
+        "--usd-per-aic",
+        type=float,
+        default=DEFAULT_USD_PER_AIC,
+        help=f"Estimated USD per AIC when converting total_nano_aiu (default: {DEFAULT_USD_PER_AIC}; pass 0 for AIC only)",
+    )
     p_rep.add_argument("--tz", choices=("local", "utc"), default="local", help="Timezone for active-day bucketing (default: local)")
     p_rep.add_argument(
         "--cache-mode",

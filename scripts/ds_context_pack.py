@@ -9,6 +9,9 @@ zero local data-file ingestion):
   - Priority bidirectional Test & Contract Tampering Watch (pytest, dbt schema.yml, macros/*.sql)
   - Strictly allowlisted Python / SQL / safe dbt YAML diff (blocking profiles.yml, .ini, .cfg, .env*, secrets)
   - Built-in secret & PII redaction gate (fails closed with exit code 3 on detected credentials by default)
+  - Optional `--with-skill <name>` (prepends `.github/skills/<name>/SKILL.md` body sans YAML frontmatter)
+    and `--copy` (stdlib clipboard via clip.exe/pbcopy/xclip) for 1-paste fallback when `#file` search
+    hides git-excluded `.trial-kit/out/audit_packet.md`.
 
 Standard library only (Python 3.9+). Safe on Windows and POSIX.
 """
@@ -19,6 +22,7 @@ import argparse
 import datetime as dt
 import math
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -76,6 +80,8 @@ DENIED_FILENAMES = {
 }
 
 DENIED_STEM_KEYWORDS = ("secret", "credential", "passwd", "password")
+
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 REMOVED_TAMPER_PATTERNS = re.compile(
     r"(assert\b|pytest\.mark|not_null|unique\b|relationships\b|accepted_values|"
@@ -145,6 +151,82 @@ def est_tokens(text: str) -> int:
     """Conservative token estimate: ceil(utf8_bytes / 3)."""
     byte_len = len(text.encode("utf-8", errors="replace"))
     return math.ceil(byte_len / 3)
+
+
+def strip_yaml_frontmatter(text: str) -> str:
+    """Remove leading YAML frontmatter (`--- ... ---`) from a SKILL.md document."""
+    cleaned = text.lstrip("\ufeff")
+    lines = cleaned.splitlines()
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in ("---", "..."):
+                return "\n".join(lines[idx + 1 :]).strip()
+    return cleaned.strip()
+
+
+def load_skill_body(repo: Path, skill_name: str) -> Tuple[str, Path]:
+    """Load `.github/skills/<name>/SKILL.md` (repo first, then kit fallback) sans YAML frontmatter."""
+    name = skill_name.strip()
+    if not SKILL_NAME_RE.match(name):
+        raise ValueError(
+            f"Invalid --with-skill name '{skill_name}'. Use lowercase letters, digits, hyphens, or underscores only (e.g., cold-audit)."
+        )
+    candidates = [
+        repo / ".github" / "skills" / name / "SKILL.md",
+        Path(__file__).resolve().parent.parent / ".github" / "skills" / name / "SKILL.md",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            raw = cand.read_text(encoding="utf-8-sig", errors="replace")
+            body = strip_yaml_frontmatter(raw)
+            if not body:
+                raise ValueError(f"Skill file '{cand}' has an empty body after stripping frontmatter.")
+            return body, cand
+    searched = ", ".join(str(p) for p in candidates)
+    raise FileNotFoundError(
+        f"Skill '{name}' not found (checked: {searched}). "
+        "Run `python ./scripts/trial_setup.py install --target-repo <repo>` first if installing into a work repo."
+    )
+
+
+def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    """Copy text to the OS clipboard using native stdlib subprocess utilities (zero temp files)."""
+    if sys.platform == "win32":
+        clip_bin = shutil.which("clip.exe") or shutil.which("clip")
+        if not clip_bin:
+            return False, "clip.exe not found on PATH"
+        # Windows clip.exe expects UTF-16LE with BOM to preserve non-ASCII punctuation cleanly.
+        proc = subprocess.run(
+            [clip_bin],
+            input=text.encode("utf-16"),
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            return True, "clip.exe"
+        return False, f"clip.exe exited with code {proc.returncode}"
+
+    if sys.platform == "darwin":
+        pbcopy = shutil.which("pbcopy")
+        if not pbcopy:
+            return False, "pbcopy not found on PATH"
+        proc = subprocess.run([pbcopy], input=text.encode("utf-8"), capture_output=True)
+        if proc.returncode == 0:
+            return True, "pbcopy"
+        return False, f"pbcopy exited with code {proc.returncode}"
+
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        exe = shutil.which(cmd[0])
+        if exe:
+            proc = subprocess.run([exe, *cmd[1:]], input=text.encode("utf-8"), capture_output=True)
+            if proc.returncode == 0:
+                return True, cmd[0]
+            return False, f"{cmd[0]} exited with code {proc.returncode}"
+
+    return False, "no supported clipboard utility (clip.exe / pbcopy / wl-copy / xclip / xsel) found"
 
 
 def luhn_valid(digits: str) -> bool:
@@ -386,6 +468,11 @@ def build_packet(args: argparse.Namespace) -> Tuple[str, int, Dict[str, int], Li
     if rc != 0:
         raise RuntimeError(f"Not a git repository: {repo} ({err.strip()})")
 
+    skill_body = ""
+    skill_name = (args.with_skill or "").strip()
+    if skill_name:
+        skill_body, _ = load_skill_body(repo, skill_name)
+
     checked_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _, branch_out, _ = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
     branch = branch_out.strip() or "DETACHED"
@@ -455,21 +542,28 @@ def build_packet(args: argparse.Namespace) -> Tuple[str, int, Dict[str, int], Li
         f"secrets={total_counts['secrets']}, pii={total_counts['pii']}, paths={total_counts['paths']}"
         + (" [REDACTED VIA --allow-redacted-secrets]" if total_counts["secrets"] > 0 else "")
     )
-    sections: List[str] = [
-        "\n".join(
-            [
-                "# DS Audit Context Packet (0-Token Read-Only Diff)",
-                "",
-                f"- **checked_at (UTC):** `{checked_at}`",
-                f"- **Repo / Branch / HEAD:** `{repo.name}` | `{branch}` | `{head_sha}`",
-                f"- **Base Ref:** `{base_ref}`{base_note} | **Working Tree:** `{dirty_str}`",
-                f"- **Diff Scope:** `{'base -> working tree (+untracked)' if args.include_working_tree else diff_range}` | **Files Included:** `{len(redacted_chunks)}` (`{len(skipped_paths)}` non-allowlisted omitted)",
-                f"- **DLP Redaction Summary:** `{dlp_line}`",
-            ]
-        ),
-        f"## Stakeholder Intent\n{intent_clean}",
-        f"## Hard Invariants\n{invariants_clean}",
+    meta_lines = [
+        "# DS Audit Context Packet (0-Token Read-Only Diff)",
+        "",
+        f"- **checked_at (UTC):** `{checked_at}`",
+        f"- **Repo / Branch / HEAD:** `{repo.name}` | `{branch}` | `{head_sha}`",
+        f"- **Base Ref:** `{base_ref}`{base_note} | **Working Tree:** `{dirty_str}`",
+        f"- **Diff Scope:** `{'base -> working tree (+untracked)' if args.include_working_tree else diff_range}` | **Files Included:** `{len(redacted_chunks)}` (`{len(skipped_paths)}` non-allowlisted omitted)",
+        f"- **DLP Redaction Summary:** `{dlp_line}`",
     ]
+    if skill_name:
+        meta_lines.append(f"- **Embedded Skill:** `/{skill_name}` (YAML frontmatter stripped for 1-paste Ask-mode use)")
+
+    sections: List[str] = []
+    if skill_body:
+        sections.append(skill_body)
+    sections.extend(
+        [
+            "\n".join(meta_lines),
+            f"## Stakeholder Intent\n{intent_clean}",
+            f"## Hard Invariants\n{invariants_clean}",
+        ]
+    )
 
     if eval_note_clean:
         sections.append(f"## Sanitized Eval Note (User-Provided)\n{eval_note_clean}")
@@ -521,7 +615,12 @@ def build_packet(args: argparse.Namespace) -> Tuple[str, int, Dict[str, int], Li
                 group_blocks.append(block)
                 remaining_tokens -= cost
             elif remaining_tokens >= 140:
-                avail_for_chunk = remaining_tokens - est_tokens(f"### `{path}` *(TRUNCATED)*\n```diff\n\n... [truncated]\n```") - section_overhead - 4
+                avail_for_chunk = (
+                    remaining_tokens
+                    - est_tokens(f"### `{path}` *(TRUNCATED)*\n```diff\n\n... [truncated]\n```")
+                    - section_overhead
+                    - 4
+                )
                 if avail_for_chunk >= 40:
                     max_chars = max(80, avail_for_chunk * 3)
                     trimmed = chunk[:max_chars].rstrip()
@@ -570,6 +669,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Diff base against working tree (staged + unstaged + allowlisted untracked files)",
     )
     parser.add_argument(
+        "--with-skill",
+        default="",
+        help="Optional Agent Skill name (e.g., cold-audit) whose SKILL.md body (sans YAML frontmatter) is prepended for 1-paste fallback",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="Also copy the finished DLP-approved packet to the system clipboard (clip.exe / pbcopy / xclip) for 1-paste fallback",
+    )
+    parser.add_argument(
         "--max-tokens",
         type=int,
         default=4000,
@@ -595,6 +704,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     try:
         packet, tokens, counts, secret_files = build_packet(args)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -602,7 +714,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if counts["secrets"] > 0 and not args.allow_redacted_secrets:
         print(
             f"BLOCKED (exit 3): Detected {counts['secrets']} high-confidence secret/credential "
-            f"pattern(s) in: {', '.join(secret_files)}. Refused to write audit packet (fail-closed). "
+            f"pattern(s) in: {', '.join(secret_files)}. Refused to write or copy audit packet (fail-closed). "
             "Remove credentials from the diff, or re-run with --allow-redacted-secrets to emit [REDACTED_SECRET] placeholders.",
             file=sys.stderr,
         )
@@ -615,9 +727,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(packet)
+
+    clip_note = ""
+    if args.copy:
+        ok, detail = copy_to_clipboard(packet)
+        if ok:
+            clip_note = f"; copied to clipboard via {detail}"
+        else:
+            print(f"WARNING: --copy failed ({detail}); packet still saved to {out_path}", file=sys.stderr)
+
     print(
         f"wrote {out_path} (~{tokens} est. tokens, {len(packet.encode('utf-8'))} bytes; "
-        f"redacted secrets={counts['secrets']}, pii={counts['pii']}, paths={counts['paths']})"
+        f"redacted secrets={counts['secrets']}, pii={counts['pii']}, paths={counts['paths']}{clip_note})"
     )
     return 0
 
