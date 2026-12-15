@@ -462,8 +462,29 @@ def resolve_cache_mode(rows: Sequence[Dict[str, Any]], requested: str) -> Tuple[
     return "additive", "auto-detected (input_tokens excludes cache_read_tokens)"
 
 
-def is_subagent_row(row: Dict[str, Any], has_null_or_main_agent: bool) -> bool:
-    """Identify subagent calls via `parent_tool_call_id` (primary) or sparse `agent_id`."""
+def fmt_usd_rate(rate: float) -> str:
+    """Format a USD/AIC rate with >=2 and up to 6 decimals without rounding away precision."""
+    s = f"{rate:.6f}".rstrip("0")
+    if "." not in s:
+        return f"{rate:.2f}"
+    int_part, frac_part = s.split(".", 1)
+    if len(frac_part) < 2:
+        frac_part = frac_part.ljust(2, "0")
+    return f"{int_part}.{frac_part}"
+
+
+def is_subagent_row(
+    row: Dict[str, Any],
+    has_parent_tool_call_col: bool = True,
+    has_null_or_main_agent: bool = True,
+) -> bool:
+    """Identify subagent calls conservatively.
+
+    When `parent_tool_call_id` exists in the schema, classify subagents strictly via
+    non-empty `parent_tool_call_id` or an explicit `subagent` token in `agent_id`
+    (so main-thread custom IDE agent IDs like `ide-chat-v2` are never misclassified).
+    Only fall back to sparse non-main `agent_id` when the schema lacks `parent_tool_call_id`.
+    """
     if row.get("parent_tool_call_id"):
         return True
     aid = str(row.get("agent_id") or "").strip()
@@ -472,7 +493,7 @@ def is_subagent_row(row: Dict[str, Any], has_null_or_main_agent: bool) -> bool:
     low = aid.lower()
     if "subagent" in low or "sub-agent" in low or "sub_agent" in low:
         return True
-    if low not in MAIN_THREAD_AGENT_LABELS and has_null_or_main_agent:
+    if (not has_parent_tool_call_col) and (low not in MAIN_THREAD_AGENT_LABELS) and has_null_or_main_agent:
         return True
     return False
 
@@ -517,7 +538,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             if role == "cost" and actual:
                 if cost_spec["kind"] == "nano_aiu":
                     rate_str = (
-                        f", est_usd_rate=${args.usd_per_aic:.4f}/AIC"
+                        f", est_usd_rate=${fmt_usd_rate(args.usd_per_aic)}/AIC"
                         if args.usd_per_aic > 0
                         else ", est_usd=disabled (--usd-per-aic 0)"
                     )
@@ -589,7 +610,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                             est_usd = aic * args.usd_per_aic
                             print(
                                 f"  - {role}: {val} (= {aic:.4f} AIC / "
-                                f"~${est_usd:.4f} Est. USD @ ${args.usd_per_aic:.2f}/AIC)"
+                                f"~${est_usd:.4f} Est. USD @ ${fmt_usd_rate(args.usd_per_aic)}/AIC)"
                             )
                         else:
                             print(f"  - {role}: {val} (= {aic:.4f} AIC)")
@@ -608,6 +629,7 @@ def summarize_window(
     tz: dt.tzinfo,
     cache_mode: str,
     zero_based_turns: bool = True,
+    has_parent_tool_call_col: bool = True,
     has_null_or_main_agent: bool = True,
 ) -> Dict[str, Any]:
     calls = len(rows)
@@ -640,6 +662,7 @@ def summarize_window(
             "main_tokens": 0,
             "subagent_call_pct": None,
             "subagent_spend_pct": None,
+            "subagent_share_basis": None,
             "by_model": {},
             "top_sessions": [],
         }
@@ -699,7 +722,7 @@ def summarize_window(
         tot_cost += r["cost"]
         tot_rm += r["request_multiplier"]
 
-        if is_subagent_row(r, has_null_or_main_agent):
+        if is_subagent_row(r, has_parent_tool_call_col, has_null_or_main_agent):
             sub_calls += 1
             sub_cost += r["cost"]
             sub_tok += r_tot
@@ -713,7 +736,7 @@ def summarize_window(
         by_session[sid]["tokens"] += r_tot
         by_session[sid]["cost"] += r["cost"]
         by_session[sid]["request_multiplier"] += r["request_multiplier"]
-        if r["turn_index"] is not None:
+        if r["turn_index"] is not None and r["turn_index"] >= 0:
             by_session[sid]["turn_indices"].add(r["turn_index"])
         by_session[sid]["models"].add(r["model"])
 
@@ -756,10 +779,13 @@ def summarize_window(
     sub_call_pct: Optional[float] = (100.0 * sub_calls / calls) if calls > 0 else None
     if tot_cost > 0:
         sub_spend_pct: Optional[float] = 100.0 * sub_cost / tot_cost
+        sub_share_basis: Optional[str] = "spend"
     elif tot_tok > 0:
         sub_spend_pct = 100.0 * sub_tok / tot_tok
+        sub_share_basis = "tokens"
     else:
         sub_spend_pct = None
+        sub_share_basis = None
 
     top_sessions = sorted(
         (
@@ -806,6 +832,7 @@ def summarize_window(
         "main_tokens": main_tok,
         "subagent_call_pct": sub_call_pct,
         "subagent_spend_pct": sub_spend_pct,
+        "subagent_share_basis": sub_share_basis,
         "by_model": dict(by_model),
         "top_sessions": top_sessions,
     }
@@ -923,15 +950,20 @@ def cmd_report(args: argparse.Namespace) -> int:
     all_window_rows = baseline_rows + trial_rows
     cache_mode, cache_note = resolve_cache_mode(all_window_rows, args.cache_mode)
 
-    all_turns = [r["turn_index"] for r in all_window_rows if r["turn_index"] is not None]
+    all_turns = [r["turn_index"] for r in all_window_rows if r["turn_index"] is not None and r["turn_index"] >= 0]
     zero_based_turns = (min(all_turns) == 0) if all_turns else True
+    has_parent_tool_call_col = mapping.get("parent_tool_call_id") is not None
     has_null_or_main_agent = any(
         (not r["agent_id"]) or (r["agent_id"].lower() in MAIN_THREAD_AGENT_LABELS)
         for r in all_window_rows
     )
 
-    base = summarize_window(baseline_rows, tz, cache_mode, zero_based_turns, has_null_or_main_agent)
-    trial = summarize_window(trial_rows, tz, cache_mode, zero_based_turns, has_null_or_main_agent)
+    base = summarize_window(
+        baseline_rows, tz, cache_mode, zero_based_turns, has_parent_tool_call_col, has_null_or_main_agent
+    )
+    trial = summarize_window(
+        trial_rows, tz, cache_mode, zero_based_turns, has_parent_tool_call_col, has_null_or_main_agent
+    )
 
     has_cost = cost_col is not None
     cost_kind = str(cost_spec["kind"])
@@ -950,13 +982,14 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     generated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    rate_fmt = fmt_usd_rate(usd_rate)
     if cost_kind == "nano_aiu" and show_aic_usd:
         equiv_aic = args.budget / usd_rate
         budget_line = (
             f"- **Monthly Budget Cap:** `${args.budget:.2f}` (`${args.budget / 20.0:.2f}/workday` "
-            f"across 20 workdays; `~{equiv_aic:,.1f} AIC` @ `${usd_rate:.2f}/AIC`)"
+            f"across 20 workdays; `~{equiv_aic:,.1f} AIC` @ `${rate_fmt}/AIC`)"
         )
-        cost_meta = f"`{cost_col}` (`AIC` + `Est. USD` @ `${usd_rate:.4f}/AIC`)"
+        cost_meta = f"`{cost_col}` (`AIC` + `Est. USD` @ `${rate_fmt}/AIC`)"
     elif cost_kind == "nano_aiu":
         budget_line = (
             f"- **Monthly Budget Cap (Reference):** `{args.budget:.2f}` "
@@ -1027,17 +1060,28 @@ def cmd_report(args: argparse.Namespace) -> int:
     if has_subagent_cols:
         b_sc = f"{base['subagent_calls']:,} ({base['subagent_call_pct']:.1f}%)" if base["subagent_call_pct"] is not None else "n/a"
         t_sc = f"{trial['subagent_calls']:,} ({trial['subagent_call_pct']:.1f}%)" if trial["subagent_call_pct"] is not None else "n/a"
+        bases_used = {b for b in (base["subagent_share_basis"], trial["subagent_share_basis"]) if b is not None}
+        if bases_used == {"spend"}:
+            spend_basis = "Spend"
+        elif bases_used == {"tokens"}:
+            spend_basis = "Token"
+        elif not bases_used:
+            spend_basis = "Spend" if has_cost else "Token"
+        else:
+            spend_basis = "Spend/Token"
+        mixed_basis = len(bases_used) > 1
+        b_tag = f" ({base['subagent_share_basis']})" if mixed_basis and base["subagent_share_basis"] else ""
+        t_tag = f" ({trial['subagent_share_basis']})" if mixed_basis and trial["subagent_share_basis"] else ""
         b_ss = (
-            f"{base['subagent_spend_pct']:.1f}% subagent / {100.0 - base['subagent_spend_pct']:.1f}% main"
+            f"{base['subagent_spend_pct']:.1f}% subagent / {100.0 - base['subagent_spend_pct']:.1f}% main{b_tag}"
             if base["subagent_spend_pct"] is not None
             else "n/a"
         )
         t_ss = (
-            f"{trial['subagent_spend_pct']:.1f}% subagent / {100.0 - trial['subagent_spend_pct']:.1f}% main"
+            f"{trial['subagent_spend_pct']:.1f}% subagent / {100.0 - trial['subagent_spend_pct']:.1f}% main{t_tag}"
             if trial["subagent_spend_pct"] is not None
             else "n/a"
         )
-        spend_basis = "Spend" if has_cost else "Tokens"
         lines.append(f"| Subagent Calls (% of Calls) | {b_sc} | {t_sc} | — |")
         lines.append(f"| Subagent vs. Main-Thread {spend_basis} Share | {b_ss} | {t_ss} | — |")
 
@@ -1046,7 +1090,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             lines.extend(
                 [
                     f"| Total Billing (AIC) | {base['total_cost']:.4f} | {trial['total_cost']:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
-                    f"| Total Est. USD (@ ${usd_rate:.2f}/AIC) | ${base['total_cost'] * usd_rate:.4f} | ${trial['total_cost'] * usd_rate:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
+                    f"| Total Est. USD (@ ${rate_fmt}/AIC) | ${base['total_cost'] * usd_rate:.4f} | ${trial['total_cost'] * usd_rate:.4f} | {fmt_pct_delta(base['total_cost'], trial['total_cost'])} |",
                     f"| Mean / Session (AIC / Est. USD) | {base['mean_cost_per_session']:.4f} (${base['mean_cost_per_session'] * usd_rate:.4f}) | {trial['mean_cost_per_session']:.4f} (${trial['mean_cost_per_session'] * usd_rate:.4f}) | {fmt_pct_delta(base['mean_cost_per_session'], trial['mean_cost_per_session'])} |",
                     f"| Median / Session (AIC / Est. USD) | {base['median_cost_per_session']:.4f} (${base['median_cost_per_session'] * usd_rate:.4f}) | {trial['median_cost_per_session']:.4f} (${trial['median_cost_per_session'] * usd_rate:.4f}) | {fmt_pct_delta(base['median_cost_per_session'], trial['median_cost_per_session'])} |",
                     f"| Per Active Workday (AIC / Est. USD) | {base['cost_per_active_day']:.4f} (${base['cost_per_active_day'] * usd_rate:.4f}) | {trial['cost_per_active_day']:.4f} (${trial['cost_per_active_day'] * usd_rate:.4f}) | {fmt_pct_delta(base['cost_per_active_day'], trial['cost_per_active_day'])} |",
@@ -1136,7 +1180,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(report)
-        unit_desc = f"AIC+EstUSD@${usd_rate:.2f}" if show_aic_usd else unit_hdr
+        unit_desc = f"AIC+EstUSD@${rate_fmt}" if show_aic_usd else unit_hdr
         print(
             f"wrote {out_path} (baseline_calls={base['calls']}, trial_calls={trial['calls']}, "
             f"unit={unit_desc}, cache_mode={cache_mode})"

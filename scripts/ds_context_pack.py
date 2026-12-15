@@ -523,6 +523,7 @@ def build_packet(args: argparse.Namespace) -> Tuple[str, int, Dict[str, int], Li
             secret_files.append(label)
         return redacted
 
+    skill_clean = _redact_and_track(f"--with-skill:{skill_name}", skill_body) if skill_body else ""
     intent_clean = _redact_and_track("--intent", intent_text.strip())
     invariants_raw = (args.invariants or "").strip() or "[None specified — verify grain, null handling, leakage, and OOT validity]"
     invariants_clean = _redact_and_track("--invariants", invariants_raw)
@@ -555,8 +556,8 @@ def build_packet(args: argparse.Namespace) -> Tuple[str, int, Dict[str, int], Li
         meta_lines.append(f"- **Embedded Skill:** `/{skill_name}` (YAML frontmatter stripped for 1-paste Ask-mode use)")
 
     sections: List[str] = []
-    if skill_body:
-        sections.append(skill_body)
+    if skill_clean:
+        sections.append(skill_clean)
     sections.extend(
         [
             "\n".join(meta_lines),

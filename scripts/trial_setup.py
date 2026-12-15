@@ -206,6 +206,27 @@ def save_manifest(repo: Path, manifest: Dict[str, Dict[str, bool]]) -> None:
         fh.write("\n")
 
 
+def cleanup_legacy_kit_prompts(repo: Path) -> List[str]:
+    """Remove untracked legacy kit `.github/prompts/*.prompt.md` files from prior installs.
+
+    Never touches git-tracked files or unrelated user prompts, and only removes
+    `.github/prompts/` if it becomes completely empty.
+    """
+    removed: List[str] = []
+    for rel in LEGACY_PROMPT_FILES:
+        fp = repo / rel
+        if not fp.is_file():
+            continue
+        if is_git_tracked(repo, rel):
+            continue
+        fp.unlink()
+        removed.append(rel)
+    prompts_dir = repo / ".github" / "prompts"
+    if prompts_dir.is_dir() and not any(prompts_dir.iterdir()):
+        prompts_dir.rmdir()
+    return removed
+
+
 def run_verify(repo: Path) -> int:
     errors = 0
     for entry in FULL_EXCLUDE_ENTRIES:
@@ -287,6 +308,7 @@ def run_verify(repo: Path) -> int:
             ".github/skills/hostile-check/",
             ".github/skills/option-0/",
             ".github/skills/rollover/",
+            *LEGACY_PROMPT_FILES,
             ".trial-kit/",
         ],
     )
@@ -317,10 +339,14 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
         return 2
 
-    # 1. Write UTF-8 no-BOM .git/info/exclude block BEFORE copying files
+    # 1. Remove any untracked legacy kit `.github/prompts/*.prompt.md` files from prior installs
+    #    BEFORE rewriting `.git/info/exclude` so upgrading never leaves `.github/prompts/` dirty.
+    cleaned_legacy = cleanup_legacy_kit_prompts(repo)
+
+    # 2. Write UTF-8 no-BOM .git/info/exclude block BEFORE copying files
     write_exclude_block(exclude_file, FULL_EXCLUDE_ENTRIES)
 
-    # 2. Load/record ownership manifest for preserve_if_exists paths before writing
+    # 3. Load/record ownership manifest for preserve_if_exists paths before writing
     manifest = load_manifest(repo)
     preexisting = manifest["preexisting"]
 
@@ -345,9 +371,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     save_manifest(repo, manifest)
     (repo / ".trial-kit" / "out").mkdir(parents=True, exist_ok=True)
 
+    legacy_note = f", cleaned_legacy_prompts={len(cleaned_legacy)}" if cleaned_legacy else ""
     print(
         f"Installed overlay into {repo} (copied={copied}, preserved={preserved}, "
-        f"skills={len(DAILY_SKILLS)}, exclude={exclude_file})."
+        f"skills={len(DAILY_SKILLS)}{legacy_note}, exclude={exclude_file})."
     )
     if args.verify:
         return run_verify(repo)
@@ -422,8 +449,9 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         retained_entries.append(".trial-kit/")
     write_exclude_block(exclude_file, retained_entries)
 
-    # Best-effort cleanup of empty kit skill directories ONLY — NEVER touch
-    # pre-existing user or company skills under `.github/skills/`.
+    # Best-effort cleanup of untracked legacy kit prompt files & empty kit skill directories
+    # ONLY — NEVER touch git-tracked files or pre-existing user/company skills/prompts.
+    cleanup_legacy_kit_prompts(repo)
     skills_root = repo / ".github" / "skills"
     for skill in DAILY_SKILLS:
         sdir = skills_root / skill
