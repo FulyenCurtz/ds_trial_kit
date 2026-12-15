@@ -1,8 +1,10 @@
 # DS AI Workflow Trial Kit (API-Budget Edition)
 
-A standalone, team-agnostic starter kit for testing **high-ROI, low-token AI engineering & Data Science workflows** in **PyCharm + GitHub Copilot / Copilot CLI (primary)** and **VS Code + GitHub Copilot (secondary)** across Python + SQL / dbt repositories under a hard monthly API/credit cap (default: **$100/month per person**).
+A standalone, team-agnostic starter kit for testing **high-ROI, low-token AI engineering & Data Science workflows** in **PyCharm + GitHub Copilot** and **GitHub Copilot CLI** across Python + SQL / dbt repositories under a hard monthly API/credit cap (default: **$100/month per person**).
 
-Licensed under **[`MIT-0` (MIT No Attribution)](LICENSE)** — zero PowerShell scripts, zero third-party Python dependencies, fail-closed DLP redaction on diffs, cross-IDE Agent Skills (`.github/skills/<name>/SKILL.md`), and strictly local-only individual telemetry.
+> **Trial Scope Note:** This measurement trial is intentionally scoped to **PyCharm Copilot & Copilot CLI** because both populate automated per-call billing telemetry in `%USERPROFILE%\.copilot\session-store.db` (`assistant_usage_events`), giving objective baseline-vs-trial token and spend proof. Once the workflow design passes the trial, broader IDE compatibility (such as VS Code — already supported by `.github/skills/<name>/SKILL.md`) will be reintroduced in the deployed toolkit repo.
+
+Licensed under **[`MIT-0` (MIT No Attribution)](LICENSE)** — zero PowerShell scripts, zero third-party Python dependencies, fail-closed DLP redaction on diffs, standard Agent Skills (`.github/skills/<name>/SKILL.md`), and strictly local-only individual telemetry.
 
 ## Why This Repo Exists
 
@@ -12,7 +14,7 @@ This kit tests whether combining **0-token read-only local diff packaging** + **
 
 > Full evidence base: [docs/research-foundations.md](docs/research-foundations.md)  
 > Formal Pass/Partial/Fail rubric & Ethical Charter: [docs/trial-protocol.md](docs/trial-protocol.md)  
-> Quick skills usage guide (PyCharm + VS Code): [docs/skills-playbook.md](docs/skills-playbook.md)
+> Quick skills usage guide: [docs/skills-playbook.md](docs/skills-playbook.md)
 
 ---
 
@@ -22,10 +24,10 @@ This kit tests whether combining **0-token read-only local diff packaging** + **
 | :--- | :--- |
 | `LICENSE` | OSI-approved `MIT-0` (MIT No Attribution) license for clean corporate intake. |
 | `.github/copilot-instructions.md` | Strictly `<60`-line single-source instruction file (no duplicate `AGENTS.md`). |
-| `.github/skills/<name>/SKILL.md` | 5 manual Agent Skills (`disable-model-invocation: true`, works in both PyCharm and VS Code even under `.git/info/exclude`): `/cold-audit`, `/hostile-check`, `/option-0`, `/rollover`, plus Trial-Repo-only `/trial-summary`. |
-| `docs/research-foundations.md` | Self-contained research synthesis explaining *why* each habit exists (for teammates & work AI agents). |
-| `docs/trial-protocol.md` | Experimental protocol, Barbell model-routing guide, PyCharm/CLI vs. VS Code telemetry split, Ethical Charter, and objective rubric. |
-| `docs/skills-playbook.md` | 1-page decision matrix and PyCharm + VS Code walkthroughs for all 5 slash skills. |
+| `.github/skills/<name>/SKILL.md` | 5 manual Agent Skills (`disable-model-invocation: true`, works cleanly even under `.git/info/exclude`): `/cold-audit`, `/hostile-check`, `/option-0`, `/rollover`, plus Trial-Repo-only `/trial-summary`. |
+| `docs/research-foundations.md` | Self-contained research synthesis explaining *why* each habit and the trial's telemetry scope exist (for teammates & work AI agents). |
+| `docs/trial-protocol.md` | Experimental protocol, Barbell model-routing guide, Ethical Charter, and objective Pass/Partial/Fail rubric. |
+| `docs/skills-playbook.md` | 1-page decision matrix and PyCharm / Copilot CLI walkthroughs for all 5 slash skills. |
 | `scripts/trial_setup.py` | Pure-stdlib Python 3 CLI: installs/verifies/uninstalls target-repo overlays via UTF-8 no-BOM `.git/info/exclude`, preserves pre-existing `.github/skills/`, warns on JetBrains global instructions, and scaffolds local-only `trials/local/`. |
 | `scripts/ds_context_pack.py` | Zero-token, read-only, diff-only Python CLI packaging `HEAD` SHA, allowlisted Python/SQL/dbt diffs, bidirectional test-tamper watch, fail-closed secret/PII redaction (`<4k` tokens), plus optional `--with-skill <name>` and `--copy` 1-paste fallback. |
 | `scripts/trial_telemetry.py` | Zero-temp-copy, in-memory `?mode=ro` SQLite analyzer for PyCharm Copilot & Copilot CLI (`%USERPROFILE%\.copilot\session-store.db` -> `assistant_usage_events`), converting `total_nano_aiu` to AIC + Est. USD (`--usd-per-aic 0.01`) and reporting `reasoning_tokens`, `turn_index`, `request_multiplier`, and subagent spend share. |
@@ -65,15 +67,14 @@ git clone <your-corporate-trial-repo-url> ds-ai-workflow-trial
 cd ds-ai-workflow-trial
 python ./scripts/trial_setup.py init-local
 ```
-- Creates `trials/local/trial-log.md` (**strictly `.gitignore`d** — individual logs and telemetry stay local on your workstation and are never committed to shared Git). Fill in the `IDE (PyCharm / Copilot CLI / VS Code)` metadata line.
+- Creates `trials/local/trial-log.md` (**strictly `.gitignore`d** — individual logs and telemetry stay local on your workstation and are never committed to shared Git). Fill in the `Client (PyCharm / Copilot CLI)` metadata line.
 
 ### 2. Run the Day-1 Telemetry Coverage Check (Read-Only, 0 Temp Files, 0 Tokens)
 Run this directly in your own terminal (defaults to `%USERPROFILE%\.copilot\session-store.db`; pass `--db <path>` only if stored elsewhere):
 ```powershell
 python ./scripts/trial_telemetry.py inspect
 ```
-- **Primary (PyCharm Copilot & Copilot CLI):** Both automatically populate `%USERPROFILE%\.copilot\session-store.db` → `assistant_usage_events` (`total_nano_aiu`, `request_multiplier`, `cache_read_tokens`, `reasoning_tokens`, `turn_index`, `agent_id`/`parent_tool_call_id`). Note the row count, run **1 short PyCharm/CLI Ask-mode turn**, then re-run `inspect` to confirm row count increments by `+1` and verify your billing rate (`--usd-per-aic`, default `0.01`, where `1e9 nano_aiu = 1 AIC ≈ $0.01`).
-- **Secondary (VS Code Copilot Chat):** Standard VS Code Copilot Chat does **not** populate `assistant_usage_events` (and built-in debug views vary or error across corporate builds). VS Code users still run `inspect` once on Day 1 to confirm, then track rollover by turn count (`12–15` turns) and log observed spend from their corporate Copilot billing portal in the `Manual Spend (Fallback)` column of `trials/local/trial-log.md`.
+- **Mandatory Day-1 check:** PyCharm Copilot & Copilot CLI automatically populate `%USERPROFILE%\.copilot\session-store.db` → `assistant_usage_events` (`total_nano_aiu`, `request_multiplier`, `cache_read_tokens`, `reasoning_tokens`, `turn_index`, `agent_id`/`parent_tool_call_id`). Note the row count, run **1 short Ask-mode turn**, then re-run `inspect` to confirm row count increments by `+1` and verify your billing rate (`--usd-per-aic`, default `0.01`, where `1e9 nano_aiu = 1 AIC ≈ $0.01`).
 
 ### 3. Install the Lightweight Overlay Into Your Target Work DS Repo *(Prerequisite Before `ds_context_pack.py`)*
 Run this **once per target work DS repo** before running `.trial-kit/ds_context_pack.py`:
@@ -83,9 +84,7 @@ python ./scripts/trial_setup.py install --target-repo "<path-to-your-work-ds-rep
 - Installs `.github/copilot-instructions.md`, the 4 daily Agent Skills under `.github/skills/<name>/SKILL.md` (`cold-audit`, `hostile-check`, `option-0`, `rollover`), and `.trial-kit/` (`ds_context_pack.py` + `NEGATIVE_KNOWLEDGE.md`). Never installs `/trial-summary` into company DS repos.
 - Adds ONLY kit-owned paths to the target repo's `.git/info/exclude` (UTF-8 without BOM; company `.gitignore`, PR diffs, and any pre-existing `.github/skills/` stay 100% untouched). Refuses loudly (`exit 2`) if any kit path is already tracked by Git.
 - Warns if extra workspace instructions (`AGENTS.md`, `CLAUDE.md`) or JetBrains global Copilot instructions (`%LOCALAPPDATA%\github-copilot\intellij\global-copilot-instructions.md` / `~/.config/github-copilot/intellij/global-copilot-instructions.md`) exist and could double-bill system tokens.
-- **IDE verification after install (reload Chat / Window so newly added skills appear):**
-  - **PyCharm (Primary):** `Settings -> Tools -> GitHub Copilot` — verify custom instructions & Agent Skills are active; check that no bloated global JetBrains instructions are stacking on top.
-  - **VS Code (Secondary):** `Ctrl+Shift+P -> Chat: Open Customizations -> Instructions` — verify only **one** workspace instructions file is loaded, and confirm the 4 skills appear under Skills.
+- **PyCharm verification after install:** Open **`Settings -> Tools -> GitHub Copilot`** (reload/reopen Copilot Chat if newly installed so the 4 Agent Skills appear), verify custom instructions are active, and confirm no bloated JetBrains global instructions stack on top.
 - Fill the 4-line repo stub at the bottom of `.github/copilot-instructions.md`.
 - **Manual Fallback (zero setup scripts):** Copy `.github/copilot-instructions.md`, the 4 daily skill folders under `.github/skills/{cold-audit,hostile-check,option-0,rollover}/SKILL.md`, `scripts/ds_context_pack.py` → `.trial-kit/`, and `templates/NEGATIVE_KNOWLEDGE.md` → `.trial-kit/`, then append these 6 lines to `<work-repo>/.git/info/exclude`:
   ```text
@@ -106,7 +105,7 @@ python ./scripts/trial_setup.py install --target-repo "<path-to-your-work-ds-rep
      ```powershell
      python ./.trial-kit/ds_context_pack.py --base main --intent "Verbatim business/metric requirement" --invariants "grain=1 row per entity_id + as_of_date; no post-event cols" --eval-note "pytest: 14 passed, 0 failed"
      ```
-     *(Fails closed with `exit 3` if a high-confidence credential/secret pattern appears in the diff; automatically redacts emails, SSNs, Luhn-valid cards, and user-home paths.)*
+     *(Fails closed with `exit 3` if a high-confidence credential/secret pattern appears in the diff or embedded skill; automatically redacts emails, SSNs, Luhn-valid cards, and user-home paths.)*
      **1-Paste Fallback (when `#file` search hides git-excluded `.trial-kit/out/audit_packet.md`):** Add `--with-skill cold-audit --copy` to prepend the `cold-audit` skill body (sans YAML frontmatter) and copy the finished DLP-approved packet directly to your clipboard:
      ```powershell
      python ./.trial-kit/ds_context_pack.py --base main --intent "Verbatim business/metric requirement" --invariants "grain=1 row per entity_id + as_of_date" --with-skill cold-audit --copy
@@ -118,7 +117,7 @@ python ./scripts/trial_setup.py install --target-repo "<path-to-your-work-ds-rep
 ```powershell
 python ./scripts/trial_telemetry.py report --trial-start YYYY-MM-DD --budget 100 --usd-per-aic 0.01 --out "./trials/local/telemetry_report.md"
 ```
-Then open this Trial Repo in **PyCharm** (primary) or **VS Code** (secondary), start a **brand-new Copilot Chat** manually set to **Ask** mode, attach `docs/trial-protocol.md`, `docs/research-foundations.md`, `trials/local/trial-log.md`, and `trials/local/telemetry_report.md`, and run **`/trial-summary`**. Save your verdict locally to `trials/local/trial-verdict.md` (**do not commit**). If leadership requests team-wide learnings, you may voluntarily share your sanitized summary directly with your Director/lead to compile offline.
+Then open this Trial Repo in **PyCharm** (or Copilot CLI), start a **brand-new Copilot Chat** manually set to **Ask** mode, attach `docs/trial-protocol.md`, `docs/research-foundations.md`, `trials/local/trial-log.md`, and `trials/local/telemetry_report.md`, and run **`/trial-summary`**. Save your verdict locally to `trials/local/trial-verdict.md` (**do not commit**). If leadership requests team-wide learnings, you may voluntarily share your sanitized summary directly with your Director/lead to compile offline.
 
 To cleanly remove the overlay from a work repo later (preserving `NEGATIVE_KNOWLEDGE.md`, preserving any pre-existing `.github/skills/`, and keeping `git status` clean):
 ```powershell

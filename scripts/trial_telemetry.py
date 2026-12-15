@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Read-only, zero-temp-copy SQLite telemetry analyzer for local Copilot session-store.db.
 
-Primary users: PyCharm + GitHub Copilot plugin and GitHub Copilot CLI (both populate
-%USERPROFILE%\\.copilot\\session-store.db -> `assistant_usage_events` automatically).
-Secondary users: standard VS Code Copilot Chat does NOT populate `assistant_usage_events`;
-use the `Manual Spend (Fallback)` column in `trials/local/trial-log.md` with your corporate
-Copilot billing/usage portal.
+Scoped to PyCharm + GitHub Copilot plugin and GitHub Copilot CLI (both populate
+%USERPROFILE%\\.copilot\\session-store.db -> `assistant_usage_events` automatically
+for rigorous baseline-vs-trial token and spend measurement).
 
 Safely reads `assistant_usage_events` using SQLite's native shared-read `?mode=ro`
 `backup()` directly into `:memory:` (NEVER copying conversation DBs to %TEMP% and
@@ -201,9 +199,8 @@ def open_readonly_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     if not db_path.is_file():
         raise FileNotFoundError(
             f"SQLite database not found: {db_path}\n"
-            f"Note: PyCharm Copilot & Copilot CLI populate {DEFAULT_COPILOT_DB}. "
-            "Standard VS Code Copilot Chat does not populate assistant_usage_events — "
-            "pass --db <path> if your DB is elsewhere, or use Manual Spend (Fallback) in trials/local/trial-log.md."
+            f"PyCharm Copilot & Copilot CLI populate {DEFAULT_COPILOT_DB}. "
+            "Pass --db <path> if your Copilot DB is stored elsewhere."
         )
 
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -516,8 +513,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         if args.table not in tables:
             print(
                 f"WARNING: table '{args.table}' not found! "
-                "(Note: VS Code's own globalStorage session-store.db lacks assistant_usage_events; "
-                "PyCharm Copilot and Copilot CLI write to %USERPROFILE%\\.copilot\\session-store.db.)",
+                "Confirm --db points to %USERPROFILE%\\.copilot\\session-store.db "
+                "(populated by PyCharm Copilot and GitHub Copilot CLI).",
                 file=sys.stderr,
             )
             return 1
@@ -619,8 +616,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
         print("\nDay-1 Empirical Coverage Check (Mandatory Before Task 1):")
         print("  1. Note the row count above.")
-        print("  2. Primary (PyCharm Copilot / Copilot CLI): run 1 short Ask-mode turn, then re-run `inspect` and verify row count incremented by +1.")
-        print("  3. Secondary (VS Code Copilot Chat): standard VS Code Chat does NOT populate `assistant_usage_events` — log spend from your corporate Copilot billing portal in `Manual Spend (Fallback)` in `trials/local/trial-log.md`.")
+        print("  2. Run 1 short PyCharm Copilot or Copilot CLI Ask-mode turn, then re-run `inspect` and verify row count incremented by +1 before starting Task 1.")
     return 0
 
 
@@ -1019,7 +1015,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "> **LOCAL ONLY — Do not commit individual telemetry to shared Git.**",
         "",
         f"- **Generated (UTC):** `{generated_at}`",
-        f"- **Source Table:** `{args.table}` (in-memory `?mode=ro` snapshot; zero temp files; zero prompt text accessed; populated by **PyCharm Copilot & Copilot CLI** — VS Code Chat users use `Manual Spend (Fallback)`)",
+        f"- **Source Table:** `{args.table}` (in-memory `?mode=ro` snapshot; zero temp files; zero prompt text accessed; PyCharm Copilot & Copilot CLI)",
         f"- **Timezone for Active-Day Bucketing:** `{tz_label}`",
         f"- **Baseline Window:** `{baseline_start.strftime('%Y-%m-%d')}` to `{(trial_start - dt.timedelta(days=1)).strftime('%Y-%m-%d')}` (`{args.baseline_days}` days)",
         f"- **Trial Window:** `{trial_start.strftime('%Y-%m-%d')}` to `{(trial_end - dt.timedelta(days=1)).strftime('%Y-%m-%d')}`"
@@ -1192,7 +1188,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Read-only, zero-temp-copy analyzer for local Copilot session-store.db usage telemetry (PyCharm Copilot & Copilot CLI primary)."
+        description="Read-only, zero-temp-copy analyzer for local Copilot session-store.db usage telemetry (PyCharm Copilot & Copilot CLI)."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

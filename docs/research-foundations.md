@@ -1,7 +1,7 @@
 # Research Foundations: Why This Workflow Exists
 
 > **Audience:** Data Science teammates and work AI agents evaluating this trial.  
-> **Purpose:** Provide the self-contained empirical and economic evidence behind every guardrail in this kit so any reviewer (human or AI) can judge trial outcomes against first principles rather than preferences.
+> **Purpose:** Provide the self-contained empirical and economic evidence behind every guardrail and scoping decision in this kit so any reviewer (human or AI) can judge trial outcomes against first principles rather than preferences.
 
 ---
 
@@ -58,3 +58,12 @@ Studying production hub-and-spoke multi-agent systems under real cost and qualit
 - **Autonomous hub-and-spoke orchestrators or multi-agent swarms:** Inter-agent chatter and repeated discovery loops destroy API budgets without beating a clean human-directed thread + 1-shot stateless audit.
 - **Unconditional verification ceremony on Low-stakes work:** Auditing trivial one-off plots/cleanups wastes budget and slows velocity.
 - **Self-reported freshness / reactive compaction:** Never trust a long thread claiming it is "still fresh" once past `~50k–80k` tokens on pay-per-token APIs.
+
+---
+
+## 4. Why This Trial Scopes to PyCharm + Copilot CLI Only (Post-Trial Deployment Plan)
+
+The sole objective of this trial is to **prove empirically whether the workflow reduces token usage and spend** while catching silent DS bugs. Clean measurement requires automated, zero-prompt-text baseline-vs-trial billing telemetry:
+- **PyCharm + GitHub Copilot** and **GitHub Copilot CLI** both write structured per-call billing and token telemetry (`total_nano_aiu`, `request_multiplier`, `input_tokens`, `cache_read_tokens`, `output_tokens`, `reasoning_tokens`, `turn_index`, `agent_id`, `parent_tool_call_id`) into `%USERPROFILE%\.copilot\session-store.db` (`assistant_usage_events`), including historical baseline rows.
+- **Why other IDEs (including VS Code) are intentionally excluded from the measurement trial:** Standard VS Code Copilot Chat uses a separate Chronicle search index database with no `assistant_usage_events` table, embedded SDK/agent sessions append to raw prompt-bearing `events.jsonl` transcripts without populating `assistant_usage_events`, and optional OpenTelemetry file exports are forward-only (no 14-day historical baseline, tokens-only without `total_nano_aiu`). Mixing manual estimates or heterogeneous log parsers into the pilot would weaken the measurement signal.
+- **Post-Trial Reintroduction:** Because this kit uses standard **Agent Skills (`.github/skills/<name>/SKILL.md`)**, `<60`-line `.github/copilot-instructions.md`, and pure-stdlib `ds_context_pack.py`, full multi-IDE compatibility (including VS Code) will be reintroduced directly in the deployed team toolkit once the workflow design passes the trial.

@@ -1,7 +1,7 @@
-# Quick Playbook: How & When to Use the 5 Agent Skills (PyCharm + VS Code)
+# Quick Playbook: How & When to Use the 5 Agent Skills
 
 > **Why Agent Skills (`.github/skills/<name>/SKILL.md`)?**  
-> Legacy `.github/prompts/*.prompt.md` files are deprecated and unreliable across IDEs. Agent Skills under `.github/skills/<name>/SKILL.md` with `disable-model-invocation: true` work cleanly as explicit `/` slash commands in **both PyCharm Copilot (primary)** and **VS Code Copilot (secondary)** — even when hidden in `.git/info/exclude`.  
+> Legacy `.github/prompts/*.prompt.md` files are deprecated. Agent Skills under `.github/skills/<name>/SKILL.md` with `disable-model-invocation: true` work cleanly as explicit `/` slash commands in **PyCharm Copilot & GitHub Copilot CLI** — even when hidden in `.git/info/exclude` — and remain portable to additional IDEs when the toolkit is deployed post-trial.  
 > **Mode Discipline Matters:** Because `SKILL.md` does not auto-switch chat modes, every skill opens with a **bold no-tool guardrail**, and you pick the mode manually:
 > - **Fresh Ask Mode** for `/cold-audit`, `/hostile-check`, `/option-0`, and `/trial-summary` (1 single request `~$0.01–$0.15` vs. `$0.50–$3.00` for multi-turn reviewer loops). In **PyCharm**, also toggle **active-file auto-context OFF** before `/cold-audit` or `/hostile-check` so open editor tabs never leak unrelated code into a cold review.
 > - **Stay in Current Mode** for `/rollover` at the end of a `50k–80k` coding thread so changing modes/tool schemas at prefix position 0 does **not** bust your warm KV prompt cache on your largest turn.
@@ -27,7 +27,7 @@
 - **PyCharm Active-File Auto-Context OFF (for `/cold-audit` & `/hostile-check`):** PyCharm Copilot often auto-attaches your currently focused editor tab. Toggle active-file context OFF in the chat input bar before running cold audits so the reviewer sees **only** your curated, DLP-checked packet or aggregate summary.
 - **MUST be the same chat & same mode (right before retiring it):** `/rollover`.  
   *Why:* It compresses the active chat's pointers (`<= 15` lines, zero copied metrics) while preserving the warm prompt cache on that final turn so you can close that expensive thread and paste the card into Turn 1 of a fresh chat.
-- **1-Paste Fallback When `#file` Search Hides Excluded Files:** Because `.trial-kit/` is excluded in `.git/info/exclude`, some IDE `#file` pickers hide `.trial-kit/out/audit_packet.md`. Pass `--with-skill cold-audit --copy` to `ds_context_pack.py` to prepend the skill instructions (sans YAML frontmatter) and copy the full packet to your clipboard — then just paste (`Ctrl+V`) into a brand-new Ask-mode chat.
+- **1-Paste Fallback When `#file` Search Hides Excluded Files:** Because `.trial-kit/` is excluded in `.git/info/exclude`, IDE `#file` pickers may hide `.trial-kit/out/audit_packet.md`. Pass `--with-skill cold-audit --copy` to `ds_context_pack.py` to prepend the skill instructions (sans YAML frontmatter) and copy the full DLP-checked packet to your clipboard — then just paste (`Ctrl+V`) into a brand-new Ask-mode chat.
 
 ---
 
@@ -45,7 +45,7 @@
    ```powershell
    python ./.trial-kit/ds_context_pack.py --base main --intent "Verbatim business/metric ask" --invariants "grain=1 row per entity_id + as_of_date; preserve dbt not_null/unique" --eval-note "pytest: 14 passed, 0 failed"
    ```
-   *(If `#file` hides `.trial-kit/out/audit_packet.md`, add `--with-skill cold-audit --copy` for a single `Ctrl+V` paste. If credentials/secrets appear anywhere in the diff, the packager fails closed with `exit 3` and refuses to write or copy the packet.)*
+   *(If `#file` hides `.trial-kit/out/audit_packet.md`, add `--with-skill cold-audit --copy` for a single `Ctrl+V` paste. If credentials/secrets appear anywhere in the diff or embedded skill, the packager fails closed with `exit 3` and refuses to write or copy the packet.)*
 6. Open a **brand-new chat** → manually select **Ask** mode + your **frontier model** → in PyCharm toggle **active-file auto-context OFF** → attach `.trial-kit/out/audit_packet.md` and run **`/cold-audit`** (or paste directly if you used `--with-skill cold-audit --copy`).
 7. Fix any `P0`/`P1` findings; if you make a non-trivial follow-up edit, re-pack and re-audit on the new `HEAD` SHA.
 
@@ -60,15 +60,14 @@
 
 ---
 
-## 4. Common Pitfalls & Quick Fixes (PyCharm + VS Code)
+## 4. Common Pitfalls & Quick Fixes
 
 | Pitfall | Fix |
 | :--- | :--- |
-| **Slash skills don't appear right after `trial_setup.py install`** | Reload/reopen Copilot Chat in **PyCharm** (or reload window in **VS Code**) so the IDE rescans `.github/skills/<name>/SKILL.md`. |
+| **Slash skills don't appear right after `trial_setup.py install`** | Reload/reopen Copilot Chat in **PyCharm** so the IDE rescans `.github/skills/<name>/SKILL.md`. |
 | **`#file` picker hides `.trial-kit/out/audit_packet.md`** | Because `.trial-kit/` is in `.git/info/exclude`, run `ds_context_pack.py ... --with-skill cold-audit --copy` and paste (`Ctrl+V`) directly into a fresh Ask-mode chat. |
 | **PyCharm leaks an open file into `/cold-audit` or `/hostile-check`** | Toggle **active-file auto-context OFF** in the PyCharm Copilot Chat input bar before sending your fresh Ask-mode audit turn. |
-| **Double-billed system instructions across workspace + global configs** | Run `trial_setup.py verify --target-repo <repo>`. In **PyCharm**, check `Settings -> Tools -> GitHub Copilot` and verify no large `%LOCALAPPDATA%\github-copilot\intellij\global-copilot-instructions.md` (`~/.config/...` on macOS/Linux) stacks on top. In **VS Code**, run `Ctrl+Shift+P -> Chat: Open Customizations -> Instructions` and confirm only `.github/copilot-instructions.md` is active. |
-| **Running `trial_telemetry.py` for VS Code Copilot Chat** | Automated SQLite telemetry (`%USERPROFILE%\.copilot\session-store.db`) is populated by **PyCharm Copilot & Copilot CLI (primary)** — not standard VS Code Chat. VS Code users track spend via their corporate Copilot billing portal + `Manual Spend (Fallback)` in `trials/local/trial-log.md`. |
+| **Double-billed system instructions across workspace + global configs** | Run `trial_setup.py verify --target-repo <repo>`, then open PyCharm `Settings -> Tools -> GitHub Copilot` and verify no large `%LOCALAPPDATA%\github-copilot\intellij\global-copilot-instructions.md` (`~/.config/...` on macOS/Linux) stacks on top of `.github/copilot-instructions.md`. |
 | **Running `trial_telemetry.py` inside a sandboxed IDE agent** | Run `python ./scripts/trial_telemetry.py ...` directly in your own normal terminal so workspace sandboxes never block reading `%USERPROFILE%\.copilot\session-store.db`. |
 | **Assuming `.git/info/exclude` hides files from Copilot** | It only hides files from Git. Configure **GitHub Copilot Content Exclusions** for any sensitive local workspace paths. |
 | **Letting `/cold-audit` nitpick code style** | Already forbidden in `.github/skills/cold-audit/SKILL.md`; if noise creeps in anyway, log it in `trials/local/trial-log.md` so `/trial-summary` flags it for tuning. |

@@ -20,7 +20,7 @@ Read the attached/provided files:
 3. Your private local `trials/local/trial-log.md` + `trials/local/telemetry_report.md` (or anonymized aggregate summaries compiled offline).
 
 ### Hard Rules
-1. **Copy-or-Abstain (Zero Fabricated Numbers):** Every AIC/dollar/unit amount, token count, percentage, catch count, and task count MUST be copied verbatim or computed explicitly from the attached files. Verify cost units (AIC / Est. USD vs. verified USD vs. request multipliers) before comparing to the monthly cap; if required fields or DB coverage are missing with no manual fallback, mark that criterion `INCOMPLETE` rather than guessing.
+1. **Copy-or-Abstain (Zero Fabricated Numbers):** Every AIC/dollar/unit amount, token count, percentage, catch count, and task count MUST be copied verbatim or computed explicitly from the attached files. Verify cost units (AIC / Est. USD vs. verified USD vs. request multipliers) before comparing to the monthly cap; if required fields or DB coverage are missing, mark that criterion `INCOMPLETE` rather than guessing.
 2. **Enforce All 4 Rubric Criteria from `docs/trial-protocol.md` §4:**
    - Criterion 1: **Budget Control** (projected 20-workday spend vs. cap in verified units, baseline-vs-trial delta, rollover/turn-depth & subagent spend check, runaway-session check).
    - Criterion 2: **Silent-Bug Catch Signal** (real pre-merge/pre-readout catches vs. escapes & false-positive noise across Medium/High tasks).

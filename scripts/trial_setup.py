@@ -4,8 +4,8 @@ DS AI Workflow Trial overlay in a target work Git repository (zero PowerShell,
 UTF-8 no-BOM .git/info/exclude management) and scaffolding strictly local-only
 trial logs.
 
-Supports PyCharm + GitHub Copilot / Copilot CLI (primary) and VS Code Copilot
-(secondary) via shared `.github/skills/<name>/SKILL.md` Agent Skills.
+Supports PyCharm + GitHub Copilot and GitHub Copilot CLI via shared
+`.github/skills/<name>/SKILL.md` Agent Skills (portable to other IDEs post-trial).
 
 Subcommands:
   install     Install the lightweight .github/ + .trial-kit/ overlay into a target repo
@@ -279,7 +279,7 @@ def run_verify(repo: Path) -> int:
         print(
             "WARNING: Additional workspace instruction file(s) detected: "
             + ", ".join(extra_instructions)
-            + ". Check PyCharm (Settings -> Tools -> GitHub Copilot) or VS Code (Ctrl+Shift+P -> Chat: Open Customizations -> Instructions) to ensure Copilot is not double-billing instructions.",
+            + ". Check PyCharm (Settings -> Tools -> GitHub Copilot) to ensure Copilot is not double-billing instructions.",
             file=sys.stderr,
         )
 
@@ -321,9 +321,7 @@ def run_verify(repo: Path) -> int:
         return 1
 
     print("Verification PASS: all overlay files and 4 Agent Skills excluded via .git/info/exclude (UTF-8 no-BOM) and git status is clean.")
-    print("IDE Checks:")
-    print("  - PyCharm (Primary): Settings -> Tools -> GitHub Copilot (verify custom instructions & Agent Skills are active; reload/reopen Chat if newly installed; toggle active-file auto-context OFF before /cold-audit or /hostile-check).")
-    print("  - VS Code (Secondary): Ctrl+Shift+P -> Chat: Open Customizations -> Instructions (confirm only 1 workspace instructions file is loaded; reload window if newly installed so Skills appear).")
+    print("PyCharm Check: Settings -> Tools -> GitHub Copilot (verify custom instructions & Agent Skills are active; reload/reopen Chat if newly installed; toggle active-file auto-context OFF before /cold-audit or /hostile-check).")
     print("Note: .git/info/exclude hides files from Git only — configure Copilot Content Exclusions for sensitive workspace files.")
     return 0
 
@@ -520,7 +518,7 @@ def cmd_init_local(args: argparse.Namespace) -> int:
     print(f"Initialized strictly local-only trial log: {log_path}")
     print("")
     print("Next 3 commands:")
-    print("  1. Verify Copilot DB schema & Day-1 coverage (PyCharm Copilot & Copilot CLI primary; read-only, 0 temp files):")
+    print("  1. Verify Copilot DB schema & Day-1 coverage (PyCharm Copilot & Copilot CLI; read-only, 0 temp files):")
     print("     python ./scripts/trial_telemetry.py inspect")
     print("  2. Install overlay (4 Agent Skills + copilot-instructions.md + .trial-kit/) into your target work DS repo:")
     print('     python ./scripts/trial_setup.py install --target-repo "<path-to-work-ds-repo>" --verify')
@@ -534,7 +532,7 @@ def cmd_init_local(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stdlib Python setup CLI for DS AI Workflow Trial Kit (PyCharm Copilot & Copilot CLI primary; VS Code secondary; zero PowerShell)."
+        description="Stdlib Python setup CLI for DS AI Workflow Trial Kit (PyCharm Copilot & Copilot CLI; zero PowerShell)."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
