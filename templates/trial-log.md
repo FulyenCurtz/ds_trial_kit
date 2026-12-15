@@ -14,7 +14,7 @@
   - [ ] `python ./scripts/trial_telemetry.py inspect` verified `assistant_usage_events` columns (`total_nano_aiu`, `reasoning_tokens`, `turn_index`, subagent IDs) & `--usd-per-aic` rate
   - [ ] Day-1 coverage verified (1 Ask-mode turn incremented `assistant_usage_events` row count by `+1`)
   - [ ] `python ./scripts/trial_setup.py install --target-repo "<repo>" --verify` passed (`<60` lines, 4 Agent Skills under `.github/skills/`, clean `git status`, no JetBrains global-instruction bloat)
-  - [ ] PyCharm `Settings -> Tools -> GitHub Copilot` confirmed custom instructions & skills loaded (and active-file auto-context toggled OFF for cold audits)
+  - [ ] *(PyCharm only)* `Settings -> Tools -> GitHub Copilot` confirmed custom instructions & skills loaded (and active-file auto-context toggled OFF for cold audits)
 
 ---
 
@@ -33,7 +33,7 @@
 
 ## Guardrail Integrity Check (Fill Before Local `/trial-summary`)
 - **Any undisclosed test / dbt schema weakening?** `No` / `Yes (explain)`
-- **Any secret, PII, or proprietary code leaked or committed?** `No`
+- **Any secret, PII, or proprietary code leaked or committed?** `No` / `Yes (explain)`
 - **Final `.github/copilot-instructions.md` line count:** `[NN / 60 lines]`
-- **Automated `session-store.db` logging verified on Day 1?** `Yes (PyCharm / Copilot CLI)`
+- **Automated `session-store.db` logging verified on Day 1?** `Yes (PyCharm / Copilot CLI)` / `No (explain — triggers INCOMPLETE)`
 - **Personal Qualitative Verdict (2–3 sentences):** `[Which habits saved real time or caught real bugs? Which felt like unnecessary friction? Would you keep using this daily?]`
